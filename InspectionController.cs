@@ -7,30 +7,28 @@ public sealed partial class Plugin
 {
     private readonly PartyPreview preview;
     private readonly PlayerLookups lookups = new();
-    private readonly CollectionQueue collectionQueue = new();
     private readonly Dictionary<(ulong Id, string Name, string World, byte Job, uint Duty), MemberData> memberData = [];
+    private readonly Dictionary<ulong, DateTimeOffset> nameAttempts = [];
     private Credentials credentials = new();
     private CancellationTokenSource? lookupCancellation;
     private Task? lookupTask;
-    private int inspectionGeneration, lookupCacheGeneration;
-    private ulong selectedListing, lastManual;
+    private int inspectionGeneration;
+    private ulong selectedListing;
+    private (Listing Listing, NativeDetailWindow? Source, DateTimeOffset Until)? queuedInspection;
     private Listing? nativeInspectionPending;
-    private long nativeInspectionId;
+    private NativeDetailWindow? capturedDetail;
     private DateTimeOffset nativeInspectionUntil;
     private readonly CurrentPartyContext partyContext = new();
     private uint? loadedDuty;
     private Listing? lastNativeListing;
     private DateTimeOffset lastNativeSeen;
-    private bool passivePreview;
-    private int profileDetailRequests, contactDetailRequests, offPageDetailRequests;
-    private DateTimeOffset partyReadyAt, nextPartyRead, nextSocialRead, nextCollection, progressRetry, parsesRetry;
+    private DateTimeOffset partyReadyAt, nextPartyRead, nextSocialRead, nextNearbyRead, nextCollection, progressRetry, parsesRetry;
     private readonly Dictionary<uint, string> englishDuties;
     private readonly Dictionary<ulong, SocialPerson> socialPeople = [];
     internal PartyDetail? CurrentParty { get; private set; }
-    private bool NativeInspectionVisible => (ulong)Interlocked.Read(ref nativeInspectionId) is var id && id != 0 && preview.ManualId == id;
-    internal PartyDetail? NativeParty => View.Detail is { } window && FinderVisibility.ShowDetailOverlay(Running, showNativeFinder, Joining, preview.SuppressDetail, window.ListingId, preview.ManualId, NativeInspectionVisible)
+    internal PartyDetail? NativeParty => View.Detail is { } window && capturedDetail == window
         ? preview.Parties.GetValueOrDefault(window.ListingId) : null;
-    internal PartyDetail? Inspected => Collected(selectedListing);
+    private PartyDetail? Inspected => Collected(selectedListing);
     internal bool LookupBusy => lookupTask is { IsCompleted: false };
     internal string LookupStatus { get; private set; } = "Collecting matched parties in the background.";
     internal string CredentialStatus { get; private set; } = "";
@@ -38,49 +36,70 @@ public sealed partial class Plugin
     internal string SocialRosterStatus => nativeSocialStatus + (Settings.WatchFreeCompany ? " · " + companyStatus : "");
     internal bool HasTomestone => credentials.HasTomestone;
     internal bool HasFFLogs => credentials.HasFFLogs;
-    internal string CollectionDiagnostics => $"Collected parties: {preview.Parties.Count} · Data rows: {memberData.Count} · Native request: {preview.Busy}\n{LookupStatus}\n{ScanStatus}";
+    internal string CollectionDiagnostics => $"Collected parties: {preview.Parties.Count} · Data rows: {memberData.Count} · Nearby contacts in parties: {NearbyContacts.Length}\n{LookupStatus}\n{ScanStatus}";
     internal PartyDetail? Collected(ulong id)
     {
         var detail = preview.Parties.GetValueOrDefault(id);
-        var latest = listings.GetValueOrDefault(id) ?? socialListings.GetValueOrDefault(id);
-        return detail is not null && latest is not null && !CollectionQueue.Compatible(latest, detail) ? null : detail;
+        var latest = ObservedListing(id);
+        return detail is not null && latest is not null && !Inspection.RosterMatches(latest, detail.Recruitment) ? null : detail;
     }
     internal MemberData? DataFor(PreviewMember member, uint duty) => memberData.GetValueOrDefault(Inspection.MemberKey(member, duty));
     internal SocialKind Relation(PreviewMember member) => Social.Match(member, socialPeople, Settings, companyRoster);
 
-    private const string OpeningPartyDetail = "Opening party details…";
-
     internal void Inspect(Listing listing)
     {
-        if (!Running || Joining || listing.Expires <= DateTimeOffset.UtcNow) { ActionStatus("Start monitoring and select an available listing to inspect."); return; }
-        if (selectedListing != listing.Id) CancelLookups();
-        selectedListing = listing.Id;
-        if (Scanning) PauseScan("Contact scanning paused while opening a party.");
-        nativeInspectionPending = listing; nativeInspectionUntil = DateTimeOffset.UtcNow.AddSeconds(15);
-        ActionStatus(OpeningPartyDetail);
-    }
-    private void TickNativeInspection(DateTimeOffset now)
-    {
-        if (nativeInspectionPending is not { } listing)
+        var now = DateTimeOffset.UtcNow;
+        if (!Running || !CanUseNativeFinder() || windows.EditingSetup || ObservedListing(listing.Id) is not { } latest ||
+            latest.Private || latest.Expires <= now || !Social.SameListing(listing, latest) || Settings.IsRecruiterHidden(latest.Leader, now))
         {
-            if (preview.ManualId == 0 || !NativeInspectionVisible) Interlocked.Exchange(ref nativeInspectionId, 0);
+            ActionStatus("Select a current Party Finder listing to inspect.");
             return;
         }
-        if (now >= nativeInspectionUntil || listing.Expires <= now)
-        { nativeInspectionPending = null; ActionStatus("Party details could not be opened; the listing may have expired."); return; }
-        if (collecting || preview.Busy) return;
-        if (!native.FinderActive) { OpenFinderForWork(); return; }
-        if (!native.FinderReady) return;
-        native.SetManualDetailHidden(false);
-        preview.ExpectManual(listing.Id, now);
-        Interlocked.Exchange(ref nativeInspectionId, unchecked((long)listing.Id));
-        nativeInspectionPending = null;
-        if (!native.OpenListing(listing.Id))
+        queuedInspection = null;
+        if (View.Detail?.ListingId == listing.Id) return;
+        if (nativeInspectionPending is not null)
         {
-            preview.CancelExpectedManual(); Interlocked.Exchange(ref nativeInspectionId, 0);
-            ActionStatus("The game could not open this listing. It may no longer be available.");
+            ActionStatus("Party Finder is opening a listing.");
+            return;
         }
+        if (NativeRefreshPending)
+        {
+            if (native.UiBusy(allowFinder: true, allowDetail: View.Detail?.ListingId ?? 0))
+                ActionStatus("Close the current game menu to open this listing.");
+            else
+            {
+                queuedInspection = (latest, View.Detail, now.AddSeconds(8));
+                ActionStatus("Waiting for the current Party Finder request…");
+            }
+            return;
+        }
+        if (!native.OpenListing(listing.Id, View.Detail))
+        {
+            ActionStatus("Party Finder is busy. Close the current game menu and try again.");
+            return;
+        }
+        if (selectedListing != listing.Id) CancelLookups();
+        selectedListing = listing.Id;
+        nativeInspectionPending = latest;
+        nativeInspectionUntil = now.AddSeconds(8);
+        nextCollection = default;
+        ActionStatus("Opening the selected listing in Party Finder…");
     }
+
+    private void TickQueuedInspection(DateTimeOffset now)
+    {
+        if (queuedInspection is not { } waiting) return;
+        if (waiting.Source != View.Detail || now >= waiting.Until)
+        {
+            queuedInspection = null;
+            ActionStatus("Party Finder changed. Select the listing again.");
+            return;
+        }
+        if (NativeRefreshPending) return;
+        queuedInspection = null;
+        Inspect(waiting.Listing);
+    }
+
     private bool PartyReady => client.IsLoggedIn && player.IsLoaded &&
         !conditions.Any(ConditionFlag.BetweenAreas, ConditionFlag.BetweenAreas51, ConditionFlag.LoggingOut);
 
@@ -100,8 +119,14 @@ public sealed partial class Plugin
             previous.InParty == party.InParty && previous.PartyId == party.PartyId && previous.Leader == party.Leader) return;
         nextPartyRead = now.AddSeconds(1);
 
-        PreviewMember[] members = party.InParty ? native.CurrentMembers().Select(preview.Resolve).ToArray() : [];
+        PreviewMember[] members = party.InParty ? native.CurrentMembers() : [];
         if (party.InParty && members.Length == 0) return;
+        for (var i = 0; i < members.Length; i++)
+        {
+            var member = members[i];
+            preview.Remember(member.Id, member.Name, member.WorldId);
+            members[i] = preview.Resolve(member);
+        }
         // Entering or leaving an instance can re-key the same group.
         var sameParty = dutyChanged && CurrentParty is { } cached && members.Any(member =>
             member.Id != 0 && member.Id != player.ContentId && cached.Members.Any(old => old.Id == member.Id));
@@ -140,77 +165,113 @@ public sealed partial class Plugin
             if (enteredDuty && CurrentParty is not null) windows.ShowDutyParty();
         }
     }
-    private void RememberJoinedParty(Listing listing)
-    {
-        if (!View.Party.InParty || View.Party.Leader != listing.Leader) return;
-        partyContext.Remember(View.Party.PartyId, listing); nextPartyRead = default;
-    }
     private void CaptureManualDetail(DateTimeOffset now)
     {
-        if (View.Detail is not { } window || Joining || preview.Busy || preview.ManualId != window.ListingId) return;
-        if (NativeInspectionVisible && Status == OpeningPartyDetail) statusUntil = default;
-        if (lastManual != window.ListingId)
+        var window = View.Detail;
+        if (window != capturedDetail)
         {
-            if (lastManual != 0 || LookupBusy) CancelLookups();
-            selectedListing = lastManual = window.ListingId;
+            if (capturedDetail is { } previous)
+            {
+                if (LookupBusy) CancelLookups();
+                if (listings.TryGetValue(previous.ListingId, out var summary)) preview.ObserveListing(summary);
+            }
+            capturedDetail = null;
+            if (window is not null && !Settings.IsRecruiterHidden(listings.GetValueOrDefault(window.ListingId)?.Leader ?? 0, now) &&
+                native.ReadDetail(window, now) is { Recruitment: { } recruitment } detail &&
+                !Settings.IsRecruiterHidden(recruitment.Leader, now))
+            {
+                if (LookupBusy && selectedListing != window.ListingId) CancelLookups();
+                detail = WithSummaryDuty(detail);
+                preview.Store(detail);
+                lastNativeListing = detail.Recruitment;
+                lastNativeSeen = now;
+                capturedDetail = window;
+                selectedListing = window.ListingId;
+                InvalidateSocialHits();
+            }
         }
-        if (preview.Parties.GetValueOrDefault(window.ListingId)?.Recruitment is { } listing)
-        { lastNativeListing = listing; lastNativeSeen = now; }
+
+        if (nativeInspectionPending is not { } pending) return;
+        if (NativeParty?.Recruitment is { } visible && Social.SameListing(pending, visible))
+        {
+            nativeInspectionPending = null;
+            statusUntil = default;
+        }
+        else if (now >= nativeInspectionUntil || pending.Expires <= now)
+        {
+            nativeInspectionPending = null;
+            ActionStatus("Party Finder did not open the selected listing.");
+        }
     }
+
+    private PartyDetail WithSummaryDuty(PartyDetail detail) => detail.Recruitment is { } recruitment &&
+        listings.TryGetValue(detail.Id, out var summary) && Social.SameListing(summary, recruitment)
+            ? detail with { Duty = summary.IsDuty ? summary.Duty : 0, Recruitment = recruitment with { IsDuty = summary.IsDuty } }
+            : detail;
+
     private void CollectManualWhenIdle(DateTimeOffset now)
     {
-        if (View.Detail is null || !SafeToMonitor())
+        if (!PartyReady || now < nextCollection) return;
+        nextCollection = now.AddSeconds(1);
+        if (SafeToMonitor()) CaptureManualDetail(now);
+        CollectMemberNames(now);
+        if (NativeParty is { } detail)
         {
-            if (passivePreview)
-            {
-                if (lookupCancellation is not null) CancelLookups();
-                selectedListing = lastManual = 0;
-                if (View.Detail is null && SafeToMonitor())
-                {
-                    preview.Tick(now);
-                    if (preview.PlatePending) return;
-                }
-                passivePreview = false; preview.Stop(clearNames: false);
-            }
-            if (windows.PartyOpen && PartyReady && CurrentParty is { } party && now >= nextCollection)
-            {
-                nextCollection = now.AddSeconds(1);
-                StartLookup(party, now);
-            }
-            return;
+            CollectNearby(now);
+            StartLookup(detail, now);
         }
-        if (now < nextCollection) return;
-        nextCollection = now.AddMilliseconds(200); passivePreview = true;
-        preview.Tick(now); CaptureManualDetail(now);
-        if (NativeParty is not { } detail) return;
-        preview.ResolveNext([detail], now, manualDetail: true);
-        if (!LookupBusy) StartLookup(detail, now);
+        else if (windows.PartyOpen && CurrentParty is { } party) StartLookup(party, now);
+        preview.Tick(now, capturedDetail?.ListingId ?? 0);
         PruneMemberData(now);
     }
+
     private void CancelLookups(bool clearCache = false, bool keepPartyData = false)
     {
         inspectionGeneration++;
         lookupCancellation?.Cancel(); lookupCancellation?.Dispose(); lookupCancellation = null;
         if (clearCache)
         {
-            Interlocked.Increment(ref lookupCacheGeneration);
-            nativeInspectionPending = null; Interlocked.Exchange(ref nativeInspectionId, 0);
+            memberLookup.Cancel();
+            nameAttempts.Clear();
+            queuedInspection = null;
+            nativeInspectionPending = null;
             if (keepPartyData && CurrentParty is { } party)
             {
                 var partyKeys = party.Members.Select(member => Inspection.MemberKey(member, 0)).Select(key => (key.Id, key.Name, key.World)).ToHashSet();
                 foreach (var key in memberData.Keys.Where(key => !partyKeys.Contains((key.Id, key.Name, key.World))).ToArray()) memberData.Remove(key);
             }
             else memberData.Clear();
-            collectionQueue.Clear(); selectedListing = lastManual = 0;
-            socialPeople.Clear(); progressRetry = parsesRetry = default; nextSocialRead = nextCollection = default;
+            selectedListing = 0;
+            socialPeople.Clear(); progressRetry = parsesRetry = default; nextSocialRead = nextNearbyRead = nextCollection = default;
+            if (lookupTask is { IsCompleted: false } worker)
+                lookupTask = worker.ContinueWith(_ => lookups.Clear(), CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            else lookups.Clear();
         }
-        if (clearCache && !LookupBusy) lookups.Clear();
-        LookupStatus = "Collecting matched parties in the background.";
+        LookupStatus = "Waiting for available party data.";
     }
+    private void CollectNearby(DateTimeOffset now)
+    {
+        if (now < nextNearbyRead) return;
+        nextNearbyRead = now.AddSeconds(2);
+        var unresolved = preview.Parties.Values.SelectMany(detail => detail.Members)
+            .Where(member => !member.Resolved && member.Id != 0).Select(member => member.Id).ToHashSet();
+        if (unresolved.Count == 0 && !ContactActive) return;
+        var found = new List<PreviewMember>();
+        foreach (var nearby in native.ReadNearby(unresolved, ContactActive))
+        {
+            if (unresolved.Contains(nearby.Id)) preview.Remember(nearby.Id, nearby.Name, nearby.World);
+            if (!nearby.InParty) continue;
+            var member = preview.Resolve(new PreviewMember(nearby.Id, 0, nearby.Name) { WorldId = nearby.World });
+            if (Relation(member) != SocialKind.None) found.Add(member);
+        }
+        NearbyContacts = found.DistinctBy(member => member.Id).OrderBy(member => member.Name).ToArray();
+    }
+
     private void Collect(DateTimeOffset now)
     {
         if (now < nextCollection) return;
-        nextCollection = now.AddMilliseconds(200);
+        nextCollection = now.AddSeconds(1);
         if ((!ContactActive || !Settings.WatchFreeCompany) && CompanyBusy) CancelCompanyLookup();
         if (ContactActive && now >= nextSocialRead)
         {
@@ -225,55 +286,57 @@ public sealed partial class Plugin
             nativeSocialStatus = $"Friends {roster.People.Count(p => p.Kind == SocialKind.Friend)} · " +
                 (roster.FreeCompanyVerified ? $"FC native {fcCount}/{(roster.FreeCompanyTotal > 0 ? roster.FreeCompanyTotal.ToString() : "?")}" : "FC native unavailable");
             UpdateCompanyRoster(now, roster.FreeCompanyId);
-        }
-        preview.Tick(now);
-        TickNativeInspection(now);
-        foreach (var detail in preview.Parties.Values)
-        {
-            if (detail.Recruitment is not { } recruitment) continue;
-            if (listings.TryGetValue(detail.Id, out var latest) && detail.Collected > latest.Seen)
-                listings[detail.Id] = recruitment with { IsDuty = latest.IsDuty };
-            if (socialListings.TryGetValue(detail.Id, out var scanned) && detail.Collected > scanned.Seen)
-                socialListings[detail.Id] = recruitment with { IsDuty = scanned.IsDuty };
+            InvalidateSocialHits();
         }
         CaptureManualDetail(now);
-        if (nativeInspectionPending is not null || NativeInspectionVisible && NativeParty is null) return;
-        if (!collecting && !windows.NativeFinderInteracting && preview.CanPrefetch(now) && native.FinderReady &&
-            (!Scanning || scanStage == 1 && now < scanPageDeadline))
+        CollectNearby(now);
+        CollectMemberNames(now);
+        preview.Tick(now, capturedDetail?.ListingId ?? 0);
+        if (!LookupBusy && (HasTomestone || HasFFLogs))
         {
-            var profileTargets = Matches.Select(m => m.Listing).ToArray();
-            var contactTargets = socialListings.Values.Where(listing => SweepPolicy.ShowContact(listing, now));
-            var id = collectionQueue.NextPrioritized(profileTargets, contactTargets, preview.Parties, now,
-                socialCollectionQueue, ContactActive && !Scanning);
-            if (id != 0)
-            {
-                if (preview.Prefetch(id, now))
-                {
-                    if (Scanning) scanAttemptedDetails.Add(id);
-                    if (profileTargets.Any(listing => listing.Id == id)) profileDetailRequests++; else contactDetailRequests++;
-                    if (!native.PageListingIds().Contains(id)) offPageDetailRequests++;
-                }
-            }
-        }
-        var manual = NativeParty;
-        var matched = new[] { manual, Active ? CurrentParty : null }.OfType<PartyDetail>()
-            .Concat(OverviewMatches.Select(m => Collected(m.Listing.Id)).OfType<PartyDetail>())
-            .DistinctBy(p => p.Id).ToArray();
-        var resolve = ContactActive && (Settings.CustomFriends.Count > 0 || Settings.WatchFreeCompany && companyRoster.Count > 0)
-            ? matched.Concat(socialListings.Values.Where(l => SweepPolicy.ShowContact(l, now)).Select(l => Collected(l.Id)).OfType<PartyDetail>()).DistinctBy(p => p.Id) : matched;
-        if (manual is not null) preview.ResolveNext([manual], now, manualDetail: true);
-        preview.ResolveNext(resolve, now);
-        if (!LookupBusy)
-            foreach (var detail in Inspection.LookupBatches(matched.OrderByDescending(d => manual is not null && d.Id == manual.Id)
-                .ThenByDescending(d => d.Id == 0)
-                .ThenBy(d => d.Members.Where(m => m.Resolved).Select(m => DataFor(m, d.Duty)?.ProgressAt ?? DateTimeOffset.MinValue).DefaultIfEmpty().Min())))
+            var manual = NativeParty;
+            var listed = DisplayedListings().Where(listing => listing.Fresh(now) && listing.Id != manual?.Id)
+                .Select(listing => Collected(listing.Id)).OfType<PartyDetail>();
+            var inView = new[] { manual, windows.PartyOpen ? CurrentParty : null }.OfType<PartyDetail>()
+                .Concat(listed.Where(detail => windows.VisibleListings.Contains(detail.Id)));
+            var other = new[] { windows.PartyOpen ? null : CurrentParty }.OfType<PartyDetail>()
+                .Concat(listed.Where(detail => !windows.VisibleListings.Contains(detail.Id)));
+            foreach (var detail in Inspection.LookupBatches(inView).Concat(Inspection.LookupBatches(other)))
                 if (StartLookup(detail, now)) break;
+        }
         PruneMemberData(now);
-        CloseFinderIfIdle(now);
     }
+
     private void PruneMemberData(DateTimeOffset now)
     {
         foreach (var key in memberData.Where(kv => now - (kv.Value.ProgressAt > kv.Value.ParsesAt ? kv.Value.ProgressAt : kv.Value.ParsesAt) > TimeSpan.FromMinutes(10)).Select(kv => kv.Key).ToArray()) memberData.Remove(key);
+    }
+
+    private void CollectMemberNames(DateTimeOffset now)
+    {
+        if (memberLookup.Take() is { } identity)
+        {
+            preview.Remember(identity.Id, identity.Name, identity.World);
+            InvalidateSocialHits();
+            if (Settings.Debug) log.Debug("Party Scout resolved a roster member. Cached names: {Count}.", preview.CachedNames);
+        }
+        if (!memberLookup.Ready(now) || !SafeToMonitor() || !native.CanLookupMember()) return;
+
+        PartyDetail[] viewed = NativeParty is { } manual ? [manual] : [];
+        var matched = Running ? DisplayedListings().Where(listing => listing.Fresh(now)).Select(listing => Collected(listing.Id)).OfType<PartyDetail>()
+            .OrderByDescending(detail => windows.VisibleListings.Contains(detail.Id)) : Enumerable.Empty<PartyDetail>();
+        var contacts = Running && ContactActive && (Settings.CustomFriends.Count > 0 || Settings.WatchFreeCompany && companyRoster.Count > 0)
+            ? preview.Parties.Values.Where(detail => detail.Recruitment is { } listing && listing.Fresh(now)) : [];
+        var member = viewed.Concat(matched).Concat(contacts).DistinctBy(detail => detail.Id)
+            .Where(detail => detail.Recruitment is { Private: false, Parties: 1 } listing &&
+                listing.Expires > now && !Settings.IsRecruiterHidden(listing.Leader, now))
+            .SelectMany(detail => detail.Members)
+            .FirstOrDefault(candidate => candidate.Id != 0 && candidate.Id != player.ContentId && !preview.Resolve(candidate).Resolved &&
+                (!nameAttempts.TryGetValue(candidate.Id, out var tried) || now - tried >= TimeSpan.FromMinutes(5)));
+        if (member is null || !scanErrors.Enable() || !memberLookup.Request(member.Id, now)) return;
+        if (nameAttempts.Count >= 1000 && !nameAttempts.ContainsKey(member.Id))
+            nameAttempts.Remove(nameAttempts.MinBy(entry => entry.Value).Key);
+        nameAttempts[member.Id] = now;
     }
     private MemberData EnsureData(PreviewMember member, uint duty)
     {
@@ -287,7 +350,7 @@ public sealed partial class Plugin
     }
     private bool StartLookup(PartyDetail detail, DateTimeOffset now)
     {
-        if ((!Running && !passivePreview && detail.Id != 0) || Joining || LookupBusy || !HasTomestone && !HasFFLogs) return false;
+        if (LookupBusy || !HasTomestone && !HasFFLogs) return false;
         var duty = englishDuties.GetValueOrDefault(detail.Duty) ?? "";
         var members = detail.Members.Where(m => m.Resolved).ToArray();
         bool Due(DateTimeOffset at, string? error) => now - at >= TimeSpan.FromMinutes(error is null ? 5 : 1);
@@ -303,7 +366,7 @@ public sealed partial class Plugin
             return Due(data.ParsesAt, data.ParseError ?? (data.Parses?.Any(p => p.Failed || p.LatestZoneFailed) == true ? "Unavailable" : null));
         }).Take(8).ToArray() : [];
         if (progressMembers.Length == 0 && parseMembers.Length == 0) return false;
-        var creds = credentials; var generation = inspectionGeneration; var cacheGeneration = lookupCacheGeneration;
+        var creds = credentials; var generation = inspectionGeneration;
         lookupCancellation?.Dispose(); lookupCancellation = new(); var ct = lookupCancellation.Token;
         LookupStatus = "Pre-collecting public duty statistics…";
         void Apply(PreviewMember member, Action<MemberData> update) => Post(() =>
@@ -370,7 +433,6 @@ public sealed partial class Plugin
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
             catch { Post(() => { if (generation == inspectionGeneration) LookupStatus = "Collection failed; it will retry later."; }); }
-            finally { if (cacheGeneration != Volatile.Read(ref lookupCacheGeneration)) lookups.Clear(); }
         });
         return true;
     }
@@ -378,14 +440,13 @@ public sealed partial class Plugin
         : ex is OperationCanceledException ? "Provider timed out; retrying later." : "Provider unavailable; retrying later.";
     internal void SaveCredentials(Credentials entered)
     {
-        if (LookupBusy) { CredentialStatus = "Pause Watch before changing credentials during collection."; return; }
         try
         {
             var next = new Credentials(entered.Tomestone.Trim().Length > 0 ? entered.Tomestone.Trim() : credentials.Tomestone,
                 entered.ClientId.Trim().Length > 0 ? entered.ClientId.Trim() : credentials.ClientId,
                 entered.ClientSecret.Trim().Length > 0 ? entered.ClientSecret.Trim() : credentials.ClientSecret).Validated();
             Settings.TomestoneApiKey = next.Tomestone; Settings.FFLogsClientId = next.ClientId; Settings.FFLogsClientSecret = next.ClientSecret;
-            credentials = next; lookups.Clear(); CancelLookups(true); Save(); CredentialStatus = SaveError is null ? "Credentials saved." : "Credentials updated; retry saving settings.";
+            credentials = next; CancelLookups(true); Save(); CredentialStatus = SaveError is null ? "Credentials saved." : "Credentials updated; retry saving settings.";
         }
         catch { CredentialStatus = "Invalid credential format. Existing credentials were kept."; }
     }
@@ -401,8 +462,7 @@ public sealed partial class Plugin
     }
     internal void ForgetCredentials()
     {
-        if (LookupBusy) { CredentialStatus = "Pause Watch before removing credentials during collection."; return; }
         credentials = new(); Settings.TomestoneApiKey = Settings.FFLogsClientId = Settings.FFLogsClientSecret = "";
-        lookups.Clear(); CancelLookups(true); Save(); CredentialStatus = "Saved credentials removed from Party Scout.";
+        CancelLookups(true); Save(); CredentialStatus = "Saved credentials removed from Party Scout.";
     }
 }

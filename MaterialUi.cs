@@ -11,6 +11,7 @@ internal sealed partial class ScoutWindows
 {
     private float IconSide => 28 * Scale;
     private float? companionMotion;
+    private readonly MenuState glyphMenu = new();
 
     private void Main()
     {
@@ -46,25 +47,38 @@ internal sealed partial class ScoutWindows
                 if (ImGui.IsItemDeactivated()) draggingGlyph = false;
                 var hovered = ImGui.IsItemHovered();
                 if (hovered) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
-                using var popupPadding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12) * Scale);
-                if (hovered && !ImGui.IsMouseDragging(ImGuiMouseButton.Left)) ScoutTooltip("glyphHint", $"Party Scout · {(p.Active ? "Watching" : "Paused")}\nClick to {(WorkspaceOpen ? "collapse" : "expand")} · drag to move · right-click for controls");
-                if (hovered && ImGui.IsMouseClicked(ImGuiMouseButton.Right)) ImGui.OpenPopup("ScoutMenu");
-                if (ImGui.BeginPopup("ScoutMenu"))
+                var openingMenu = hovered && ImGui.IsMouseClicked(ImGuiMouseButton.Right);
+                if (openingMenu) glyphMenu.Open();
+                if (openingMenu || glyphMenu.IsOpen)
                 {
-                    if (ImGui.MenuItem(p.Active ? "Pause watching" : "Start watching")) p.Post(p.ToggleMonitoring);
-                    if (ImGui.MenuItem("Auto-join", "", p.Automation, p.Active && !p.MonitoringSuspended)) p.Post(p.ToggleAutomation);
-                    if (ImGui.MenuItem("Match alerts", "", C.Alerts)) ToggleAlerts();
-                    if (ImGui.MenuItem("Show native Party Finder", "", p.ShowNativeFinder)) p.Post(p.ToggleNativeFinder);
-                    ImGui.Separator();
-                    if (ImGui.MenuItem("All matches")) OpenCompanionPage(CompanionView.AllMatches);
-                    if (ImGui.MenuItem("Search profiles")) ShowCompanionView(CompanionView.SearchProfiles);
-                    if (ImGui.MenuItem("Your party")) ShowCompanionView(CompanionView.Party);
-                    if (ImGui.MenuItem("Friends & contacts")) OpenContacts();
-                    ImGui.Separator();
-                    if (ImGui.MenuItem("Settings")) ShowSettings();
-                    if (ImGui.MenuItem("Close companion and stop watching")) { DismissDutyParty(); MainOpen = false; }
-                    ImGui.EndPopup();
+                    switch (Material.Menu("ScoutMenu", glyphMenu,
+                    [
+                        new(p.Active ? "Pause watching" : "Start watching"),
+                        new("Timed offers", Disabled: !p.Active || p.MonitoringSuspended) { CheckKind = MaterialMenuCheckKind.Checkbox, Checked = p.TimedOffers },
+                        new("Match alerts") { CheckKind = MaterialMenuCheckKind.Checkbox, Checked = C.Alerts },
+                        new("Open Party Finder"),
+                        new("All matches", DividerBefore: true),
+                        new("Search profiles"),
+                        new("Your party"),
+                        new("Friends & contacts"),
+                        new("Settings", DividerBefore: true),
+                        new("Close companion and stop watching"),
+                    ], width: 280))
+                    {
+                        case 0: p.Post(p.ToggleMonitoring); break;
+                        case 1: p.Post(p.ToggleTimedOffers); break;
+                        case 2: ToggleAlerts(); break;
+                        case 3: p.Post(p.OpenNativeFinder); break;
+                        case 4: OpenCompanionPage(CompanionView.AllMatches); break;
+                        case 5: ShowCompanionView(CompanionView.SearchProfiles); break;
+                        case 6: ShowCompanionView(CompanionView.Party); break;
+                        case 7: OpenContacts(); break;
+                        case 8: ShowSettings(); break;
+                        case 9: DismissDutyParty(); MainOpen = false; break;
+                    }
                 }
+                else if (hovered && !ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+                    ScoutTooltip("glyphHint", $"Party Scout · {WatchLabel}\nClick to {(WorkspaceOpen ? "collapse" : "expand")} · drag to move · right-click for controls");
                 var target = WorkspaceOpen ? 1f : 0f;
                 var step = ImGui.GetIO().DeltaTime / .18f;
                 reveal = reducedMotion || companionMotion is not { } previous ? target :
@@ -87,10 +101,10 @@ internal sealed partial class ScoutWindows
         if (!MainOpen) { p.Post(() => p.Stop("Closed. Monitoring stopped.")); return; }
         var bounds = reveal > 0 ? CompanionPanel(position, side, reveal, glyphWindow) : (position, position + size);
         var bannerY = position.Y + side / 2;
-        if (!EditingSetup && p.Active && CurrentOffer is { } offer && (!WorkspaceOpen || companionView != CompanionView.Offer) &&
-            (p.Alert.Deadline.HasValue || p.Joining || C.Alerts && C.Toast && p.Banners.Current?.Listing.Id == offer.Listing.Id))
+        if (!p.NativeMenuInUse && !EditingSetup && p.Active && CurrentOffer is { } offer && (!WorkspaceOpen || companionView != CompanionView.Offer) &&
+            (p.Alert.Deadline.HasValue || C.Alerts && C.Toast && p.Banners.Current?.Listing.Id == offer.Listing.Id))
             OfferBanner(offer, bounds, bannerY, side);
-        else if (C.Alerts && C.Toast && !EditingSetup && p.Active && !p.Joining && p.Banners.Current is { } banner &&
+        else if (!p.NativeMenuInUse && C.Alerts && C.Toast && !EditingSetup && p.Active && p.Banners.Current is { } banner &&
             !(banner.Count == 1 && companionView == CompanionView.Offer && p.Alert.Target?.Listing.Id == banner.Listing.Id))
             SlideBanner(banner, bounds, bannerY, side);
     }
@@ -98,7 +112,7 @@ internal sealed partial class ScoutWindows
     private void ToggleAlerts() { C.Alerts = !C.Alerts; p.Post(p.AlertsChanged); }
 
     private static readonly MaterialPalette CompanionToolbar = WorkspaceTheme.Dark with { ButtonPaddingSmall = 8 };
-    private string WatchLabel => p.Active ? "Watching" : "Paused";
+    private string WatchLabel => p.MonitoringSuspended ? "Waiting" : p.Active ? "Watching" : "Paused";
     private float CompanionHeaderHeight => 16 * Scale + IconSide;
     private float MatchRowHeight => Math.Max(48 * Scale, 2 * ImGui.GetTextLineHeight() + 8 * Scale);
     private float ContactRowHeight => ImGui.GetTextLineHeight() + 4 * Scale;
@@ -107,7 +121,7 @@ internal sealed partial class ScoutWindows
         Math.Max(64 * Scale, ImGui.CalcTextSize(label).X + (2 * CompanionToolbar.ButtonPaddingSmall + (icon ? 24 : 0)) * Scale);
 
     private bool WrapCompanionTools(float width) =>
-        CompanionButtonWidth(WatchLabel, true) + CompanionButtonWidth("Auto-join", true) + 3 * IconSide + 16 * Scale > width - 56 * Scale;
+        CompanionButtonWidth(WatchLabel, true) + CompanionButtonWidth("Timed offers", true) + 3 * IconSide + 16 * Scale > width - 56 * Scale;
 
     private float CompanionControlsHeight(float width) => (76 + (WrapCompanionTools(width) ? 32 : 0)) * Scale;
 
@@ -196,13 +210,14 @@ internal sealed partial class ScoutWindows
         {
             case CompanionView.Party: YourParty(); break;
             case CompanionView.SearchProfiles: Setup(); break;
-            case CompanionView.Listing: ListingPage(); break;
             case CompanionView.Contacts: PageHeading("Friends & contacts"); Contacts(); break;
             case CompanionView.ContactResults:
                 PageHeading("Found contacts");
                 var hits = p.SocialHits;
-                if (hits.Length == 0) SecondaryText("No contacts found.");
-                else ContactParties(hits.GroupBy(hit => hit.Listing.Id), ContactRowHeight);
+                var nearby = NearbyWithoutListing(hits);
+                if (hits.Length == 0 && nearby.Length == 0) SecondaryText("No contacts seen in the available listings or nearby.");
+                ContactParties(hits.GroupBy(hit => hit.Listing.Id), ContactRowHeight);
+                NearbyContactRows(nearby);
                 break;
             case CompanionView.ContactScan: PageHeading("Scan details"); ContactScanDetails(); break;
             case CompanionView.Settings: PageHeading("Settings"); Settings(); break;
@@ -246,19 +261,18 @@ internal sealed partial class ScoutWindows
             color: p.Active ? MaterialControlColor.Success : MaterialControlColor.Secondary)) p.Post(p.ToggleMonitoring);
         ScoutTooltip("watchHint", p.Active ? "Pause watching" : "Start watching Party Finder");
         ImGui.SameLine(0, 4 * Scale);
-        if (Material.Button("Auto-join", p.Textures, p.Automation ? "stop" : "play_arrow",
-            variant: p.Automation ? MaterialButtonVariant.Contained : MaterialButtonVariant.Text,
-            buttonSize: MaterialButtonSize.Small, color: p.Automation ? MaterialControlColor.Warning : MaterialControlColor.Secondary,
-            disabled: !p.Active || p.MonitoringSuspended)) p.Post(p.ToggleAutomation);
-        ScoutTooltip("autoHint", p.Automation ? "Stop auto-join and cancel the countdown" : "Enable timed auto-join");
+        if (Material.Button("Timed offers", p.Textures, p.TimedOffers ? "stop" : "play_arrow",
+            variant: p.TimedOffers ? MaterialButtonVariant.Contained : MaterialButtonVariant.Text,
+            buttonSize: MaterialButtonSize.Small, color: p.TimedOffers ? MaterialControlColor.Warning : MaterialControlColor.Secondary,
+            disabled: !p.Active || p.MonitoringSuspended)) p.Post(p.ToggleTimedOffers);
+        ScoutTooltip("autoHint", p.TimedOffers ? "Stop timed offers" : "Start a countdown for better matches");
         var utilityX = (wrap ? right : toolRight) - (3 * IconSide + 8 * Scale);
         var utilityY = glyph.Y + (side - IconSide) / 2 + (wrap ? (opensUp ? -32 * Scale : side) : 0);
         ImGui.SetCursorScreenPos(new Vector2(utilityX, utilityY));
         using (ImRaii.PushColor(ImGuiCol.Text, C.Alerts ? Accent : Muted))
             if (Icon(C.Alerts ? FontAwesomeIcon.Bell : FontAwesomeIcon.BellSlash, "alerts", C.Alerts ? "Mute match alerts" : "Enable match alerts")) ToggleAlerts();
         ImGui.SameLine(0, 4 * Scale);
-        if (Icon(p.ShowNativeFinder ? FontAwesomeIcon.Eye : FontAwesomeIcon.EyeSlash, "finder",
-            p.ShowNativeFinder ? "Hide the native list during scans" : "Show the native list during scans")) p.Post(p.ToggleNativeFinder);
+        if (Icon(FontAwesomeIcon.ExternalLinkAlt, "finder", "Open Party Finder")) p.Post(p.OpenNativeFinder);
         ImGui.SameLine(0, 4 * Scale);
         if (Icon(FontAwesomeIcon.Cog, "settings", "Settings")) ShowSettings();
 
@@ -291,13 +305,14 @@ internal sealed partial class ScoutWindows
         var matches = p.OverviewMatches;
         var hits = p.SocialHits;
         var contacts = hits.GroupBy(hit => hit.Listing.Id).ToArray();
-        var found = hits.DistinctBy(hit => (hit.Member.Name, hit.Member.World)).Count();
+        var nearby = NearbyWithoutListing(hits);
+        var found = hits.Length + nearby.Length;
         var header = CompanionHeaderHeight;
         var rowGap = 4 * Scale;
         var available = heightLimit - controlsHeight - 2 * cardGap;
         var contactRow = ContactRowHeight;
         var contactBody = C.CompanionContactsExpanded
-            ? CompanionLayout.ContactBodyHeight(hits.Length, contacts.Length, available, header, contactRow, rowGap) : 0;
+            ? CompanionLayout.ContactBodyHeight(found, contacts.Length + nearby.Length, available, header, contactRow, rowGap) : 0;
         var contactHeight = header + (contactBody > 0 ? rowGap + contactBody : 0);
         var matchBudget = available - contactHeight;
 
@@ -305,15 +320,31 @@ internal sealed partial class ScoutWindows
         var empty = matches.Length == 0 && status is null ? EmptyMatchesMessage() : null;
         var line = ImGui.GetTextLineHeight() + rowGap;
         var showStatus = (status ?? empty) is not null && matchBudget >= header + line;
-        var reviewOffer = p.Alert.Target is { } offer && C.Alerts && C.OpenBetterMatch != true && !p.Automation
+        var reviewOffer = p.Alert.Target is { } offer && C.Alerts && C.OpenBetterMatch != true && !p.TimedOffers
             ? offer.Listing.Id : 0;
         var showReview = reviewOffer != 0 && matchBudget >= header + (showStatus ? line : 0) + IconSide + rowGap;
         var matchHeader = header + (showStatus ? line : 0) + (showReview ? IconSide + rowGap : 0);
-        var matchRow = MatchRowHeight;
-        var matchCount = CompanionLayout.FitRows(matches.Length, matchBudget, matchHeader, matchRow, rowGap);
         var showMatches = matchBudget >= header;
         var allMatches = companionView == CompanionView.AllMatches;
-        var matchHeight = !showMatches ? 0 : allMatches ? matchBudget : matchHeader + matchCount * (matchRow + rowGap);
+        var matchHeight = !showMatches ? 0 : allMatches ? matchBudget : matchHeader;
+        var matchRow = MatchRowHeight;
+        var summaries = new List<(Match Match, string[] Flags, int ExtraLines, float Height)>();
+        if (showMatches && !allMatches)
+        {
+            var width = ImGui.GetContentRegionAvail().X - 48 * Scale;
+            var limit = CompanionLayout.FitRows(matches.Length, matchBudget, matchHeader, matchRow, rowGap);
+            for (var i = 0; i < limit; i++)
+            {
+                var match = matches[i];
+                var labelWidth = width - ImGui.CalcTextSize($"{match.Listing.Filled}/{match.Listing.Total}").X - 8 * Scale;
+                var flags = RecruitmentLabels.Wrap(RecruitmentLabels.For(match.Listing), labelWidth, static text => ImGui.CalcTextSize(text).X);
+                var extraLines = flags.Length == 1 && ImGui.CalcTextSize(flags[0]).X + 110 * Scale <= labelWidth ? 0 : flags.Length;
+                var height = matchRow + ImGui.GetTextLineHeight() * extraLines;
+                if (matchHeight + height + rowGap > matchBudget) break;
+                summaries.Add((match, flags, extraLines, height));
+                matchHeight += height + rowGap;
+            }
+        }
         if (bottom is { } edge)
         {
             var start = ImGui.GetCursorScreenPos();
@@ -330,7 +361,7 @@ internal sealed partial class ScoutWindows
                 DrawMatchCardHeading();
                 if (showStatus) OneLine((status ?? empty)!, Muted);
                 if (showReview && ScoutButton("Review better match", small: true)) OpenCompanionPage(CompanionView.Offer);
-                for (var i = 0; i < matchCount; i++) ListingSummary(matches[i]);
+                foreach (var (match, flags, extraLines, height) in summaries) ListingSummary(match, flags, extraLines, height);
             });
         }
         CompanionCard("CompanionContacts", contactHeight, () =>
@@ -342,6 +373,7 @@ internal sealed partial class ScoutWindows
             {
                 MatchParentFontSize(font);
                 ContactParties(contacts, contactRow);
+                NearbyContactRows(nearby);
             }
             ImGui.EndChild();
         });
@@ -366,7 +398,8 @@ internal sealed partial class ScoutWindows
         var result = $"{count} found";
         var width = ImGui.CalcTextSize(result).X + (count > 0 ? 2 * Theme.ButtonPaddingSmall * Scale : 0);
         var expanded = C.CompanionContactsExpanded;
-        var actions = expanded ? 2 * IconSide + 4 * Scale : IconSide;
+        var switchWidth = 34 * Scale;
+        var actions = IconSide + switchWidth + 4 * Scale;
         var inset = width + actions + 8 * Scale;
         ImGui.BeginGroup();
         var textY = start.Y + Math.Max(0, (IconSide - ImGui.GetTextLineHeight()) / 2);
@@ -383,11 +416,12 @@ internal sealed partial class ScoutWindows
             ImGui.TextColored(Muted, result);
             if (!p.ContactActive) ScoutTooltip("contactStatus", "Contact scan paused.");
         }
-        if (expanded)
-        {
-            ImGui.SetCursorScreenPos(new Vector2(right - actions, start.Y));
-            if (Icon(FontAwesomeIcon.SlidersH, "people", "Manage contact scanning")) OpenContacts();
-        }
+        var scanEnabled = p.ContactActive;
+        ImGui.SetCursorScreenPos(new Vector2(right - actions, start.Y + (IconSide - 20 * Scale) / 2));
+        if (Material.Switch("##contactScan", ref scanEnabled, MaterialSelectionSize.Small,
+                disabled: !p.Active || (p.MonitoringSuspended && !scanEnabled)))
+            p.Post(scanEnabled ? p.StartScan : p.StopScan);
+        ScoutTooltip("contactScanHint", !p.Active ? "Start Watch to scan contacts" : scanEnabled ? "Pause contact scanning" : "Start contact scanning");
         ImGui.SetCursorScreenPos(new Vector2(right - IconSide, start.Y));
         if (Icon(expanded ? FontAwesomeIcon.ChevronUp : FontAwesomeIcon.ChevronDown, "contactsDisclosure",
             expanded ? "Collapse contacts" : "Expand contacts"))
@@ -421,10 +455,14 @@ internal sealed partial class ScoutWindows
 
     private void OfferBanner(Match offer, (Vector2 Min, Vector2 Max) bounds, float centerY, float side)
     {
-        var height = Math.Max(side, 2 * ImGui.GetTextLineHeight() * FontWindowScale + 14 * Scale);
+        var padding = new Vector2(8, 5) * Scale;
+        var lineHeight = ImGui.GetCurrentContext().FontBaseSize * FontWindowScale;
+        var contentHeight = Math.Max(IconSide, 2 * lineHeight + ImGui.GetStyle().ItemSpacing.Y);
+        // ImGui can include one extra screen pixel in the window's content extent.
+        var height = MathF.Ceiling(Math.Max(side, contentHeight + 2 * padding.Y)) + 1;
         var strip = CompanionBanner(bounds, centerY, height, 326 * Scale, 1);
         if (strip.Width < 4 * IconSide) return;
-        using var style = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(8, 5) * Scale)
+        using var style = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, padding)
             .Push(ImGuiStyleVar.WindowRounding, 6 * Scale).Push(ImGuiStyleVar.WindowMinSize, Vector2.Zero).Push(ImGuiStyleVar.WindowBorderSize, 0);
         using var background = ImRaii.PushColor(ImGuiCol.WindowBg, Theme.Paper);
         ImGui.SetNextWindowPos(strip.Position);
@@ -445,7 +483,7 @@ internal sealed partial class ScoutWindows
             if (fullReview ? ScoutButton("Review", new Vector2(reviewWidth, IconSide), small: true)
                 : Icon(FontAwesomeIcon.ArrowRight, "review", "Review better match")) OpenCompanionPage(CompanionView.Offer);
             ImGui.SameLine(0, 4 * Scale);
-            if (Icon(FontAwesomeIcon.Times, "dismiss", p.Joining ? "Cancel switch" : "Dismiss better match")) DismissOffer();
+            if (Icon(FontAwesomeIcon.Times, "dismiss", "Dismiss better match")) DismissOffer();
         }
         ImGui.End();
     }
@@ -472,11 +510,11 @@ internal sealed partial class ScoutWindows
             if (ImGui.InvisibleButton("Open new matches", new Vector2(strip.Width, height)))
             {
                 if (banner.Count > 1) OpenCompanionPage(CompanionView.AllMatches);
-                else if (p.Alert.Target?.Listing.Id == banner.Listing.Id) OpenCompanionPage(CompanionView.Offer);
-                else OpenListingPage(banner.Listing);
+                else OpenNativeListing(banner.Listing);
                 p.Banners.Dismiss();
             }
             if (ImGui.IsItemHovered()) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+            if (banner.Count == 1) RecruiterMenu(banner.Listing);
             var draw = ImGui.GetWindowDrawList();
             var line = ImGui.GetTextLineHeight();
             var pos = PixelAligned(new Vector2(strip.ContentX + 12 * Scale, strip.Position.Y + (height - 2 * line) / 2));
@@ -500,6 +538,14 @@ internal sealed partial class ScoutWindows
     private bool ScoutButton(string label, Vector2? size = null, bool small = false, MaterialButtonVariant variant = MaterialButtonVariant.Text) =>
         Material.Button(label, variant, small ? MaterialButtonSize.Small : MaterialButtonSize.Medium,
             size: size ?? new Vector2(0, IconSide));
+
+    private bool ScoutRowButton(string id, Vector2 size, bool disabled = false)
+    {
+        var start = ImGui.GetCursorScreenPos();
+        if (ImGui.IsRectVisible(start, start + size))
+            ImGui.GetWindowDrawList().AddRectFilled(start, start + size, ImGui.GetColorU32(Theme.Paper), Theme.ButtonRounding * Scale);
+        return Material.Button(id, MaterialButtonVariant.Text, disabled, size);
+    }
 
     private bool ScoutTextField(string id, string hint, ref string value, int maxLength, bool multiline = false) =>
         Material.TextField(id, hint, ref value, MaterialTextFieldVariant.Filled,

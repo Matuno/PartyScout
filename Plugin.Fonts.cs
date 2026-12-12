@@ -1,8 +1,6 @@
-using Dalamud;
 using Dalamud.Interface;
-using Dalamud.Interface.GameFonts;
 using Dalamud.Interface.ManagedFontAtlas;
-using PartyScout.Core;
+using DalamudUi;
 
 namespace PartyScout;
 
@@ -31,18 +29,11 @@ public sealed partial class Plugin
         {
             try
             {
-                IFontHandle TextFont(DalamudAsset asset) => atlas.NewDelegateFontHandle(e => e.OnPreBuild(tk =>
-                {
-                    var size = UiBuilder.DefaultFontSizePx * scale;
-                    var font = tk.AddDalamudAssetFont(asset, new SafeFontConfig { SizePx = size, GlyphRanges = TypographyScale.TextRanges });
-                    tk.AddGameGlyphs(new GameFontStyle(GameFontFamily.Axis, size), TypographyScale.GameFallbackRanges, font);
-                    tk.AttachExtraGlyphsForDalamudLanguage(new SafeFontConfig { SizePx = size, MergeFont = font });
-                    tk.Font = font;
-                }));
-                nextBody = TextFont(DalamudAsset.NotoSansCjkRegular);
-                nextHeading = TextFont(DalamudAsset.NotoSansCjkMedium);
+                var size = UiBuilder.DefaultFontSizePx * scale;
+                nextBody = MaterialTypographyFonts.CreateTextFont(atlas, size);
+                nextHeading = MaterialTypographyFonts.CreateTextFont(atlas, size, mediumWeight: true);
                 nextIcon = atlas.NewDelegateFontHandle(e => e.OnPreBuild(tk =>
-                    tk.AddFontAwesomeIconFont(new SafeFontConfig { SizePx = UiBuilder.DefaultFontSizePx * scale })));
+                    tk.AddFontAwesomeIconFont(new SafeFontConfig { SizePx = size })));
             }
             catch (Exception ex)
             {

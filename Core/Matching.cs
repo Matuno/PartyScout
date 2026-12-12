@@ -24,6 +24,8 @@ public sealed class SearchProfile
     public string Include = "", Exclude = "";
     public bool Regex;
     public bool RequireFullDutySize = true;
+    public bool StrictHealerSlots = true;
+    public bool AssumeStrictPartyComposition;
     public PartyObjectives Objectives;
     public ClearRequirements ClearRequirements;
 
@@ -74,9 +76,15 @@ public sealed class SearchGroup
     public bool Enabled = true;
 }
 
+public sealed record HiddenRecruiter(string Name, ushort World, DateTimeOffset? Until)
+{
+    internal bool ActiveAt(DateTimeOffset now) => Until is null || Until > now;
+}
+
 public class Settings
 {
     public List<WatchedPlayer> CustomFriends = [];
+    public Dictionary<ulong, HiddenRecruiter> HiddenRecruiters = [];
     public bool WatchFriends = true, WatchFreeCompany = true;
     public uint CurrentPartyDuty;
     public List<SearchProfile> Profiles = [];
@@ -91,7 +99,7 @@ public class Settings
     public bool Alerts = true;
     public int JoinDelay = 30;
     public int DutyPartySeconds = 15;
-    public bool Toast = true, Sound = true, ShowNativeFinder;
+    public bool Toast = true, Sound = true;
     public bool? OpenBetterMatch;
     public int SoundId = 6;
     public float Scale = 1, Rounding = 8, RowSpacing = 4, Opacity = .98f;
@@ -115,8 +123,26 @@ public class Settings
 
     internal bool RemoveSearch(SearchProfile profile) => Profiles.Count > 1 && Profiles.Remove(profile);
 
+    internal bool IsRecruiterHidden(ulong recruiter, DateTimeOffset now) =>
+        recruiter != 0 && HiddenRecruiters.TryGetValue(recruiter, out var entry) && entry.ActiveAt(now);
+
+    internal bool HideRecruiter(Listing listing, DateTimeOffset now, bool indefinitely = false)
+    {
+        if (listing.Leader == 0) return false;
+        HiddenRecruiters[listing.Leader] = new(listing.Host, listing.HomeWorld, indefinitely ? null : now.AddDays(1));
+        return true;
+    }
+
+    internal void PruneHiddenRecruiters(DateTimeOffset now)
+    {
+        foreach (var key in HiddenRecruiters.Keys.Where(id => id == 0 || HiddenRecruiters[id] is not { } entry || !entry.ActiveAt(now)).ToArray())
+            HiddenRecruiters.Remove(key);
+    }
+
     public void Normalize(int? savedVersion = null)
     {
+        HiddenRecruiters ??= [];
+        PruneHiddenRecruiters(DateTimeOffset.UtcNow);
         CustomFriends ??= [];
         CustomFriends = CustomFriends.Where(p => p is not null && p.World > 0 && !string.IsNullOrWhiteSpace(p.Name))
             .Select(p => new WatchedPlayer { Name = p.Name.Trim()[..Math.Min(p.Name.Trim().Length, 64)], World = p.World })
@@ -200,6 +226,8 @@ public static class Jobs
         var index = Array.IndexOf(Rows, (byte)row);
         return row <= byte.MaxValue && index >= 0 ? 1UL << (index + 1) : 0;
     }
+    internal static IEnumerable<uint> InMask(ulong mask) =>
+        Rows.Where(row => (mask & Mask(row)) != 0).Select(row => (uint)row);
     public static Role? RoleOf(byte job) => job switch
     {
         1 or 3 or 19 or 21 or 32 or 37 => Role.Tank,
@@ -227,9 +255,19 @@ public sealed record Listing(ulong Id, ulong Leader, uint Duty, bool IsDuty, str
     public byte Loot { get; init; }
     public byte Languages { get; init; }
     public bool Beginners { get; init; }
+    internal bool Recent(DateTimeOffset now) => now - Seen < TimeSpan.FromMinutes(2) && Expires > now;
     public bool Fresh(DateTimeOffset now) => now - Seen < TimeSpan.FromSeconds(25) && Expires > now;
-    public bool Accepts(uint job) => !Private && (!OnePerJob || !JobsPresent.Contains((byte)job)) &&
-        Slots.Take(Total).Where((_, i) => i < JobsPresent.Length && JobsPresent[i] == 0).Any(mask => (mask & Jobs.Mask(job)) != 0);
+    internal ulong[] OpenJobMasks()
+    {
+        var masks = new ulong[Math.Min(Total, Math.Min(Slots.Length, JobsPresent.Length))];
+        if (Private) return masks;
+        var taken = OnePerJob ? JobsPresent.Take(Total).Aggregate(0UL, (mask, job) => mask | Jobs.Mask(job)) : 0;
+        for (var slot = 0; slot < masks.Length; slot++)
+            if (JobsPresent[slot] == 0) masks[slot] = Slots[slot] & ~taken;
+        return masks;
+    }
+
+    public bool Accepts(uint job) => OpenJobMasks().Any(mask => (mask & Jobs.Mask(job)) != 0);
 }
 
 public sealed record Match(Listing Listing, int Score, uint[] PlayableJobs)
@@ -237,6 +275,7 @@ public sealed record Match(Listing Listing, int Score, uint[] PlayableJobs)
     public string[] ProfileNames { get; init; } = [];
     public bool UsesJobPreferences { get; init; }
     public Dictionary<uint, double> JobPreferences { get; init; } = [];
+    internal SlotChoice[] SlotChoices { get; init; } = [];
     public uint[] PreferredJobs => JobPreferences.OrderByDescending(pair => pair.Value).ThenBy(pair => pair.Key).Select(pair => pair.Key).ToArray();
     public double PreferenceBonus => JobPreferences.Count == 0 ? 0 : JobPreferences.Values.Max();
     public double Rank => UsesJobPreferences ? Listing.Filled + PreferenceBonus : Score;
@@ -277,19 +316,20 @@ public sealed class ListingFilter
         }
     }
 
-    public Match? Evaluate(Listing listing, DateTimeOffset now)
+    public Match? Evaluate(Listing listing, DateTimeOffset now, bool retainRecent = false)
     {
-        if (!listing.Fresh(now) || listing.Filled >= listing.Total || listing.Private) return null;
-        var jobs = new HashSet<uint>();
+        if (!(retainRecent ? listing.Recent(now) : listing.Fresh(now)) ||
+            listing.Filled >= listing.Total || listing.Private || settings.IsRecruiterHidden(listing.Leader, now)) return null;
+        var jobs = 0UL;
         var names = new List<string>();
         var preferences = new Dictionary<uint, double>();
+        ListingOpenings? openings = null;
+        SlotChoice[]? slotChoices = null;
         foreach (var (profile, include, exclude, includeTerms, excludeTerms) in profiles)
         {
-            if (errors.ContainsKey(profile) || !profile.Targets(listing)) continue;
+            if (profile.Jobs.Count == 0 || errors.ContainsKey(profile) || !profile.Targets(listing)) continue;
             if (profile.RequireFullDutySize && listing.IsDuty && dutySizes.TryGetValue(listing.Duty, out var size) && size > 0 && listing.Total < size) continue;
             if (!MatchesRecruitment(profile, listing)) continue;
-            var playable = profile.Jobs.Where(listing.Accepts).ToArray();
-            if (playable.Length == 0) continue;
             try
             {
                 var description = listing.Description;
@@ -298,14 +338,22 @@ public sealed class ListingFilter
                     : includeTerms.All(t => description.Contains(t, StringComparison.OrdinalIgnoreCase)) &&
                       !excludeTerms.Any(t => description.Contains(t, StringComparison.OrdinalIgnoreCase));
                 if (!matches) continue;
-                jobs.UnionWith(playable); names.Add(profile.Name);
-                foreach (var job in playable.Where(profile.PreferredJobs.Contains))
-                    preferences[job] = Math.Max(preferences.GetValueOrDefault(job), .5 + profile.PreferredFillAllowance);
             }
-            catch (RegexMatchTimeoutException) { errors[profile] = "Regular expression took too long. This profile is paused until corrected."; }
+            catch (RegexMatchTimeoutException)
+            {
+                errors[profile] = "Regular expression took too long. This profile is paused until corrected.";
+                continue;
+            }
+            openings ??= new(listing);
+            var playable = openings.Add(profile, slotChoices ??= new SlotChoice[listing.Total]);
+            if (playable == 0) continue;
+            jobs |= playable; names.Add(profile.Name);
+            foreach (var job in profile.PreferredJobs)
+                if ((playable & Jobs.Mask(job)) != 0)
+                    preferences[job] = Math.Max(preferences.GetValueOrDefault(job), .5 + profile.PreferredFillAllowance);
         }
-        return jobs.Count == 0 ? null : new Match(listing, Jobs.Score(listing.JobsPresent.Take(listing.Total), settings), jobs.Order().ToArray())
-            { ProfileNames = names.Distinct().ToArray(), UsesJobPreferences = UsesJobPreferences, JobPreferences = preferences };
+        return jobs == 0 ? null : new Match(listing, Jobs.Score(listing.JobsPresent.Take(listing.Total), settings), Jobs.InMask(jobs).Order().ToArray())
+            { ProfileNames = names.Distinct().ToArray(), UsesJobPreferences = UsesJobPreferences, JobPreferences = preferences, SlotChoices = slotChoices! };
     }
 
     private static bool MatchesRecruitment(SearchProfile profile, Listing listing)

@@ -21,13 +21,45 @@ internal static class CompanionLayout
     }
 }
 
-internal static class FinderVisibility
+internal static class RecruitmentLabels
 {
-    internal static bool HideFinder(bool active, bool show) => active && !show;
-    internal static bool HideDetail(bool active, bool show, bool background, bool joining, bool selected = false) =>
-        active && (!(show || selected) || background || joining);
-    internal static bool ShowDetailOverlay(bool active, bool show, bool joining, bool background, ulong visible, ulong manual, bool selected = false) =>
-        visible != 0 && visible == manual && (!active || show || selected) && !joining && !background;
+    internal static IEnumerable<string> For(Listing listing)
+    {
+        var objective = (PartyObjectives)listing.Objective;
+        if ((objective & PartyObjectives.Completion) != 0) yield return "Duty Completion";
+        if ((objective & PartyObjectives.Practice) != 0) yield return "Practice";
+        if ((objective & PartyObjectives.Loot) != 0) yield return "Loot";
+        if ((listing.Conditions & 2) != 0) yield return "Duty Complete";
+        if ((listing.Conditions & 4) != 0) yield return "Duty Incomplete";
+        if ((listing.Conditions & 8) != 0) yield return "Weekly Reward Unclaimed";
+        if ((listing.DutySettings & 1) != 0) yield return "Unsynced";
+        if ((listing.DutySettings & 2) != 0) yield return "Minimum IL";
+        if ((listing.DutySettings & 4) != 0) yield return "No Echo";
+        if (listing.OnePerJob) yield return "One per job";
+        if (listing.Private) yield return "Password";
+        if (listing.Beginners) yield return "Beginners welcome";
+        if (listing.Loot == 1) yield return "Greed Only";
+        if (listing.Loot == 2) yield return "Lootmaster";
+        if (listing.ItemLevel > 0) yield return $"i{listing.ItemLevel}";
+    }
+
+    internal static string[] Wrap(IEnumerable<string> labels, float width, Func<string, float> measure)
+    {
+        var lines = new List<string>();
+        var line = "";
+        foreach (var label in labels)
+        {
+            var next = line.Length == 0 ? label : line + " · " + label;
+            if (measure(next) <= width) line = next;
+            else
+            {
+                if (line.Length > 0) lines.Add(line);
+                line = TextFit.Ellipsize(label, width, measure);
+            }
+        }
+        if (line.Length > 0) lines.Add(line);
+        return lines.ToArray();
+    }
 }
 
 internal static class RosterSummary

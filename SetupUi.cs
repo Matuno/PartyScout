@@ -228,19 +228,14 @@ internal sealed partial class ScoutWindows
             if (PreferenceSwitch("Enabled", ref profile.Enabled)) ProfileChanged();
             ImGui.EndTable();
         }
-        var group = C.GroupFor(profile.GroupId);
+        var group = C.Groups.FindIndex(group => group.Id == profile.GroupId) + 1;
         ImGui.AlignTextToFramePadding(); FieldLabel("Group"); ImGui.SameLine();
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.BeginCombo("##SearchGroup", group?.Name ?? "Ungrouped"))
+        MaterialSelectOption[] groups = [new("Ungrouped"), .. C.Groups.Select(group => new MaterialSelectOption(group.Name))];
+        if (Material.Select("##SearchGroup", groups, ref group, "Ungrouped", false, null, true))
         {
-            if (ImGui.Selectable("Ungrouped", group is null)) { profile.GroupId = Guid.Empty; ProfileChanged(); }
-            foreach (var choice in C.Groups)
-            {
-                ImGui.PushID(choice.Id.ToString());
-                if (ImGui.Selectable(choice.Name, choice == group)) { profile.GroupId = choice.Id; ProfileChanged(); }
-                ImGui.PopID();
-            }
-            ImGui.EndCombo();
+            profile.GroupId = group > 0 ? C.Groups[group - 1].Id : Guid.Empty;
+            ProfileChanged();
         }
         ScoutDivider();
         SectionTitle("Duty");
@@ -256,6 +251,11 @@ internal sealed partial class ScoutWindows
 
     private void DrawProfileFilters(SearchProfile profile)
     {
+        FieldLabel("Party composition");
+        if (PreferenceSwitch("Strict healer slots", ref profile.StrictHealerSlots)) ProfileChanged();
+        ScoutTooltip("strictHealerSlots", "Assumes the party should have a regen and a shield healer");
+        if (PreferenceSwitch("Assume strict party composition", ref profile.AssumeStrictPartyComposition)) ProfileChanged();
+        ScoutTooltip("strictPartyComposition", "Assumes one melee, one physical ranged and one caster, plus any fourth DPS.");
         var recruitmentLabel = profile.Objectives != PartyObjectives.Any || profile.ClearRequirements != ClearRequirements.Any
             ? "Objective & clear requirements · filtered" : "Objective & clear requirements";
         ImGui.Spacing();
@@ -390,8 +390,10 @@ internal sealed partial class ScoutWindows
     {
         void Row(uint id, string name)
         {
-            if (!ImGui.Selectable(name + "##duty" + id, id == selected)) return;
-            choose(id);
+            using var alignment = ImRaii.PushStyle(ImGuiStyleVar.ButtonTextAlign, new Vector2(0, .5f));
+            if (ScoutButton(Fit(name, ImGui.GetContentRegionAvail().X - 20 * Scale) + "###duty" + id, new Vector2(-1, IconSide),
+                small: true, variant: id == selected ? MaterialButtonVariant.Outlined : MaterialButtonVariant.Text))
+                choose(id);
         }
 
         if (selected != 0) FieldValue("Selected", p.DutyLabel(selected));
@@ -413,13 +415,23 @@ internal sealed partial class ScoutWindows
                     foreach (var expansion in group.Where(duty => DutyPicker.Matches(duty, query)).GroupBy(duty => (duty.ExpansionId, duty.Expansion)))
                     {
                         ImGui.PushID(expansion.Key.ExpansionId.ToString());
-                        var expanded = true;
-                        if (searching) { ImGui.TextDisabled(expansion.Key.Expansion); ImGui.Indent(12 * Scale); }
-                        else expanded = ImGui.TreeNode(expansion.Key.Expansion);
-                        if (expanded)
+                        void DrawDuties()
                         {
                             foreach (var duty in expansion) Row(duty.Id, duty.Name);
-                            if (searching) ImGui.Unindent(12 * Scale); else ImGui.TreePop();
+                        }
+                        if (searching)
+                        {
+                            ImGui.TextDisabled(expansion.Key.Expansion);
+                            ImGui.Indent(12 * Scale);
+                            DrawDuties();
+                            ImGui.Unindent(12 * Scale);
+                        }
+                        else
+                        {
+                            var key = ImGui.GetID("expanded");
+                            var expanded = ImGui.GetStateStorage().GetInt(key, 0) != 0;
+                            if (Material.Accordion("expansion", expansion.Key.Expansion, ref expanded, DrawDuties, false, true))
+                                ImGui.GetStateStorage().SetInt(key, expanded ? 1 : 0);
                         }
                         ImGui.PopID();
                     }

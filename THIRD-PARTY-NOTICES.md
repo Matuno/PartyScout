@@ -8,7 +8,7 @@ The upstream member-lookup implementation credits OpenRadar for the approach. Pa
 
 ## DalamudUi
 
-Party Scout uses DalamudUi for Material-inspired controls. License texts for Material UI, MUI X Community, d3-shape, and Material Icons are included as `LICENSE-MUI`, `LICENSE-MUI-X`, `LICENSE-D3-SHAPE`, and `LICENSE-MATERIAL-ICONS`.
+Party Scout uses DalamudUi for Material-inspired controls. License texts are included for Material UI, MUI X Community, d3-shape, Material Icons, Noto Sans, and Markdig.
 
 ## AI assistance
 

@@ -5,10 +5,6 @@ using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Dalamud.Game.ClientState.Conditions;
-using Dalamud.Game.Addon.Lifecycle;
-using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
-using Dalamud.Game.Chat;
-using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Game.Command;
 using Dalamud.Game.Gui.PartyFinder.Types;
 using Dalamud.Game;
@@ -36,17 +32,18 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly IPartyFinderGui pf;
     private readonly ICommandManager commands;
     private readonly IPluginLog log;
-    private readonly IChatGui chat;
-    private readonly IToastGui toastGui;
-    private readonly Dictionary<string, uint> quietPlateToastMessages = new(StringComparer.Ordinal);
-    private readonly IAddonLifecycle addonLifecycle;
     private readonly NativePartyFinder native;
+    private readonly RemoteRosterCapture remoteRosters;
+    private readonly RemoteListingRefresh remoteListings;
+    private readonly PublicMemberLookup memberLookup;
+    private readonly ScanErrors scanErrors;
+    internal bool MemberNamePending(ulong id) => memberLookup.IsPending(id);
     internal ITextureProvider Textures { get; }
     internal (ushort Id, string Name)[] WorldChoices { get; }
     private readonly ScoutWindows windows;
     private readonly ConcurrentQueue<Action> actions = new();
-    private readonly ConcurrentQueue<(Listing Listing, int Segment)> incoming = new();
-    private readonly Dictionary<ulong, Listing> listings = [], batch = [];
+    private readonly ConcurrentQueue<(Listing Listing, int Generation, bool FinalSegment)> incoming = new();
+    private readonly Dictionary<ulong, Listing> listings = [];
     private readonly ICallGateProvider<string> listTests;
     private readonly ICallGateProvider<string, string> runTests;
     private readonly string assemblyHash;
@@ -54,62 +51,62 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly Dictionary<uint, string> jobNames;
     private readonly Dictionary<uint, string> dutyNames;
     private ListingFilter filter;
-    private DateTimeOffset nextRefresh, collectingUntil, nextEvaluation, statusUntil;
-    private bool collecting, disposed;
-    private volatile bool active, contactActive, showNativeFinder;
-    private int finderShowEvents, finderDrawEvents, finderVisibleDraws, finderOffThreadEvents;
-    private int finderBlockedDraws, detailBlockedDraws, detailOffThreadEvents;
-    private readonly bool quietListingError, quietPlateErrors;
-    private int lastBatchCount;
+    private DateTimeOffset nextEvaluation, statusUntil;
+    private volatile bool active, contactActive, disposed;
+    private int watchGeneration;
 
     internal Configuration Settings { get; }
     internal bool Active { get => active; private set => active = value; }
     internal bool ContactActive => contactActive;
-    internal bool ShowNativeFinder => showNativeFinder;
-    internal bool Automation { get; private set; }
+    internal bool TimedOffers { get; private set; }
     internal AlertState Alert { get; } = new();
     internal MatchBanners Banners { get; } = new();
     internal Match[] Matches { get; private set; } = [];
     internal Match[] OverviewMatches { get; private set; } = [];
     internal Listing[] OverviewListings { get; private set; } = [];
     internal Listing? CurrentListing { get; private set; }
-    internal NativeView View { get; private set; } = new(false, Vector2.Zero, Vector2.Zero, new(false, 0, [], 0, false), 0);
+    private static readonly NativeView NoView = new(false, Vector2.Zero, Vector2.Zero, new(false, 0, [], 0, false), 0);
+    internal NativeView View { get; private set; } = NoView;
     internal string Status { get; private set; } = "Open Party Scout to start watching.";
     internal string? SaveError { get; private set; }
     internal string? FilterError => filter.Error;
     internal string? FilterErrorFor(SearchProfile profile) => filter.ErrorFor(profile);
     internal DateTimeOffset LastRefresh { get; private set; }
-    internal string? ActionMessage => monitoringSuspended || Joining || DateTimeOffset.UtcNow < statusUntil ? Status : null;
+    internal string? ActionMessage => monitoringSuspended || DateTimeOffset.UtcNow < statusUntil ? Status : null;
+    internal bool NativeMenuInUse { get; private set; }
     internal bool UsesJobPreferences => filter.UsesJobPreferences;
     internal string ScoreUnit => UsesJobPreferences ? "fit" : "pts";
     internal double? CurrentScore => View.Party.InParty ? filter.CurrentRank(View.Party.Jobs, View.CurrentJob, partyContext.Duty) : -1;
-    internal bool Joining => joining is not null;
-    internal bool QuietBackgroundAvailable => preview.QuietAudioAvailable && quietListingError && quietPlateErrors &&
-        Volatile.Read(ref finderOffThreadEvents) == 0 && Volatile.Read(ref detailOffThreadEvents) == 0;
     internal (uint Id, string Name, Role Role)[] JobChoices { get; }
     internal DutyChoice[] DutyChoices { get; }
     internal IGrouping<DutyCategory, DutyChoice>[] DutyGroups { get; }
 
     public Plugin(IDalamudPluginInterface pluginInterface, IFramework framework, IClientState clientState,
         ICondition condition, IPartyFinderGui partyFinder, ICommandManager commandManager, IPluginLog log,
-        IGameGui gui, IPartyList party, IPlayerState player, IDataManager data, IGameInteropProvider interop, ITextureProvider textures, IChatGui chatGui, IToastGui toastGui, IAddonLifecycle addonLifecycle, IDutyState dutyState)
+        IGameGui gui, IPartyList party, IPlayerState player, IObjectTable objects, IDataManager data, ITextureProvider textures,
+        IDutyState dutyState, ISigScanner scanner, IGameInteropProvider interop)
     {
         pi = pluginInterface; this.framework = framework; client = clientState; this.player = player; conditions = condition; pf = partyFinder;
-        commands = commandManager; this.log = log; chat = chatGui; this.toastGui = toastGui; this.addonLifecycle = addonLifecycle;
+        commands = commandManager; this.log = log;
         this.dutyState = dutyState;
         Textures = textures;
         Settings = pi.GetPluginConfig() as Configuration ?? new Configuration();
         var migrate = Settings.Version < Configuration.CurrentVersion || Settings.Profiles is not { Count: > 0 } || Settings.CurrentPartyDuty != 0 ||
             Settings.WindowMode == RibbonMode.Half || Settings.OpenBetterMatch is null;
         Settings.CurrentPartyDuty = 0;
-        Settings.Normalize(Settings.Version); Settings.Version = Configuration.CurrentVersion; showNativeFinder = Settings.ShowNativeFinder;
+        Settings.Normalize(Settings.Version); Settings.Version = Configuration.CurrentVersion;
         RefreshFonts();
         dutySizes = data.GetExcelSheet<ContentFinderCondition>().Where(d => d.RowId > 0 && d.ContentMemberType.IsValid)
             .ToDictionary(d => d.RowId, d => ListingFilter.DutyCapacity(d.ContentMemberType.Value.MembersPerParty, d.ContentMemberType.Value.PartyCount));
         filter = new ListingFilter(Settings, dutySizes);
         if (migrate) Save();
         assemblyHash = HashAssembly(pi.AssemblyLocation);
-        native = new NativePartyFinder(gui, party, player);
+        native = new NativePartyFinder(gui, party, player, objects);
+        remoteRosters = new RemoteRosterCapture(framework, interop, scanner, log);
+        remoteListings = new RemoteListingRefresh(framework, interop, scanner, log, ReceiveBackgroundListing);
+        memberLookup = new PublicMemberLookup(framework, interop, log);
+        scanErrors = new ScanErrors(framework, data, interop, log, SuppressFinderError,
+            now => native.CanLookupMember() && memberLookup.SuppressError(now));
         try { credentials = new Credentials(Settings.TomestoneApiKey, Settings.FFLogsClientId, Settings.FFLogsClientSecret).Validated(); }
         catch { CredentialStatus = "Saved API credentials have an invalid format. Re-enter them in Settings."; }
         var worlds = data.GetExcelSheet<World>().ToDictionary(w => (ushort)w.RowId,
@@ -117,25 +114,7 @@ public sealed partial class Plugin : IDalamudPlugin
         WorldChoices = worlds.Where(w => w.Key > 0 && w.Value.Item1.Length > 0 && w.Value.Item2.Length > 0)
             .Select(w => (w.Key, w.Value.Item1)).OrderBy(w => w.Item2).ToArray();
         windows = new ScoutWindows(this);
-        preview = new PartyPreview(framework, native, interop, () => windows.NativeFinderInteracting,
-            id => joining?.Listing.Id == id,
-            id => worlds.TryGetValue(id, out var world) ? world : ("", ""));
-        try
-        {
-            var logText = data.GetExcelSheet<Lumina.Excel.Sheets.LogMessage>(ClientLanguage.English)
-                .Where(row => row.RowId == 974 || row.RowId is >= 5855 and <= 5860)
-                .ToDictionary(row => row.RowId, row => row.Text.ToString());
-            quietListingError = logText.GetValueOrDefault(974u) == "Could not retrieve party recruitment information.";
-            quietPlateErrors = logText.GetValueOrDefault(5855u) == "Unable to retrieve adventurer plate information." &&
-                Enumerable.Range(5856, 5).All(id => logText.GetValueOrDefault((uint)id)?.StartsWith("Unable to display adventurer plate", StringComparison.Ordinal) == true);
-            if (quietPlateErrors)
-                foreach (var row in data.GetExcelSheet<Lumina.Excel.Sheets.LogMessage>().Where(row => row.RowId is >= 5855 and <= 5860))
-                {
-                    var text = row.Text.ToString();
-                    if (!string.IsNullOrWhiteSpace(text)) quietPlateToastMessages[text] = row.RowId;
-                }
-        }
-        catch { log.Warning("Party Scout could not verify background error messages; they will remain visible."); }
+        preview = new PartyPreview(id => worlds.TryGetValue(id, out var world) ? world : ("", ""));
         englishDuties = data.GetExcelSheet<ContentFinderCondition>(ClientLanguage.English)
             .Where(d => d.RowId > 0 && d.Name.ToString().Length > 0).ToDictionary(d => d.RowId, d => d.Name.ToString());
         var classJobs = data.GetExcelSheet<ClassJob>();
@@ -161,13 +140,6 @@ public sealed partial class Plugin : IDalamudPlugin
         listTests.RegisterFunc(() => JsonSerializer.Serialize(new[] { new { name = "smoke", readOnly = true, description = "Checks monitor state, native adapter and loaded assembly." } }));
         runTests.RegisterFunc(Smoke);
         commands.AddHandler("/partyscout", new CommandInfo(Command) { HelpMessage = "Open Party Scout. Subcommands: party, people, stop, settings." });
-        foreach (var eventType in new[] { AddonEvent.PreShow, AddonEvent.PostShow, AddonEvent.PostSetup, AddonEvent.PreDraw })
-        {
-            addonLifecycle.RegisterListener(eventType, "LookingForGroup", OnFinderLifecycle);
-            addonLifecycle.RegisterListener(eventType, "LookingForGroupDetail", OnJoinLifecycle);
-            addonLifecycle.RegisterListener(eventType, "SelectYesno", OnJoinLifecycle);
-        }
-        chat.LogMessage += OnLogMessage; toastGui.ErrorToast += OnErrorToast;
         pi.UiBuilder.Draw += Draw; pi.UiBuilder.OpenMainUi += OpenMain; pi.UiBuilder.OpenConfigUi += OpenSettings;
         framework.Update += Update;
     }
@@ -188,33 +160,27 @@ public sealed partial class Plugin : IDalamudPlugin
         windows.MainOpen = true;
         if (Active) return;
         if (!SafeToMonitor()) { ActionStatus("Available when logged in, outside duties and combat."); return; }
-        var wasRunning = Running;
-        Active = true; Automation = false;
-        if (!wasRunning) { territory = client.TerritoryType; StartEngine(); }
-        nextRefresh = DateTimeOffset.MinValue;
+        Active = true; TimedOffers = false;
+        territory = client.TerritoryType;
+        StartEngine();
         if (Settings.WatchFriends || Settings.WatchFreeCompany || Settings.CustomFriends.Count > 0) StartScan();
     }
     internal void ToggleMonitoring() { if (Active) Stop("Monitoring paused."); else Open(); }
-    internal void ToggleNativeFinder()
+    internal void OpenNativeFinder()
     {
-        showNativeFinder = !showNativeFinder; Settings.ShowNativeFinder = showNativeFinder;
-        if (Running)
+        if (!CanUseNativeFinder() || NativeRefreshPending || nativeInspectionPending is not null || !native.Open())
         {
-            if (showNativeFinder) native.FinishFinderShow();
-            native.SetHidden(FinderVisibility.HideFinder(Running, showNativeFinder));
-            if (showNativeFinder || NativeInspectionVisible)
-            {
-                native.SetManualDetailHidden(false);
-            }
-            else if (!Joining && preview.DetailOpen) native.SetManualDetailHidden(true);
+            ActionStatus("Party Finder is busy. Close the current menu or wait for the refresh.");
+            return;
         }
-        Save();
+        var until = DateTimeOffset.UtcNow.AddSeconds(1);
+        queuedInspection = null;
+        if (nextListingRequest < until) nextListingRequest = until;
     }
-    internal void ToggleAutomation()
+    internal void ToggleTimedOffers()
     {
-        Automation = Active && Running && !Automation;
-        if (Automation) return;
-        if (Joining) CancelJoin("Party switch cancelled. Check your party.");
+        TimedOffers = Running && !TimedOffers;
+        if (TimedOffers) return;
         Alert.Clear();
     }
     internal void Changed()
@@ -222,17 +188,35 @@ public sealed partial class Plugin : IDalamudPlugin
         var preferred = filter.UsesJobPreferences;
         Settings.Normalize(); filter = new ListingFilter(Settings, dutySizes);
         if (preferred != filter.UsesJobPreferences) Alert.Reset();
-        if (Joining) CancelJoin("Party switch cancelled. Check your party.");
         Save(); RebuildMatches(DateTimeOffset.UtcNow, announce: false); Alert.SuppressExisting(Matches);
     }
     internal void AlertsChanged()
     {
         if (!Settings.Alerts || !Settings.Toast) Banners.Hide();
-        if (!Automation) Alert.Clear();
+        if (!TimedOffers) Alert.Clear();
+        Save();
+    }
+    internal void HideRecruiter(Listing listing, bool indefinitely)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (!Settings.HideRecruiter(listing, now, indefinitely)) return;
+        if (Alert.Target?.Listing.Leader == listing.Leader) Alert.Clear();
+        if (nativeInspectionPending?.Leader == listing.Leader) nativeInspectionPending = null;
+        HiddenRecruitersChanged(now);
+    }
+    internal void UnhideRecruiter(ulong recruiter)
+    {
+        if (Settings.HiddenRecruiters.Remove(recruiter)) HiddenRecruitersChanged(DateTimeOffset.UtcNow);
+    }
+    private void HiddenRecruitersChanged(DateTimeOffset now)
+    {
+        InvalidateSocialHits();
+        RebuildMatches(now);
         Save();
     }
     internal void Save()
     {
+        Settings.PruneHiddenRecruiters(DateTimeOffset.UtcNow);
         try { pi.SavePluginConfig(Settings); SaveError = null; }
         catch (Exception ex) { SaveError = "Could not save settings. Changes remain in this session; retry in Settings."; log.Error(ex, "Party Scout configuration save failed."); }
     }
@@ -241,13 +225,13 @@ public sealed partial class Plugin : IDalamudPlugin
     internal string JobNames(IEnumerable<uint> jobs) => string.Join(" / ", jobs.Select(id => jobNames.GetValueOrDefault(id) ?? "Unknown job"));
     internal void DismissAlert()
     {
-        if (Joining) CancelJoin("Party switch cancelled. Check your party.");
         if (Banners.Current is { Count: 1 } banner && Alert.Target?.Listing.Id == banner.Listing.Id) Banners.Dismiss();
         Alert.Dismiss();
     }
 
     private void Receive(IPartyFinderListing l, IPartyFinderListingEventArgs args)
     {
+        var generation = Volatile.Read(ref watchGeneration);
         if (disposed || !Running || incoming.Count >= 1000 || l.Id == 0 || l.SlotsAvailable is < 1 or > 48 || l.SlotsFilled > l.SlotsAvailable) return;
         var now = DateTimeOffset.UtcNow;
         var slots = l.Slots.Select(s => s.Accepting.Aggregate(0UL, (mask, flag) => mask | (ulong)flag)).ToArray();
@@ -257,73 +241,24 @@ public sealed partial class Plugin : IDalamudPlugin
             (search & (1 << 5)) != 0, (search & (1 << 1)) != 0, l.Parties, l.MinimumItemLevel,
             now, now.AddSeconds(l.SecondsRemaining))
             { Host = l.Name.TextValue, HomeWorld = (ushort)l.HomeWorld.RowId, Objective = (byte)l.Objective, Conditions = (byte)l.Conditions,
-                DutySettings = (byte)l.DutyFinderSettings, Loot = (byte)l.LootRules, Beginners = l.BeginnersWelcome }, args.BatchNumber));
+                DutySettings = (byte)l.DutyFinderSettings, Loot = (byte)l.LootRules, Beginners = l.BeginnersWelcome }, generation, args.BatchNumber == 0));
     }
-    private void OnLogMessage(ILogMessage message)
+
+    private void ReceiveBackgroundListing(Listing listing)
     {
-        if ((!Running && !passivePreview) || !framework.IsInFrameworkUpdateThread) return;
-        if (message.LogMessageId != 974 && message.LogMessageId is not (>= 5855 and <= 5860)) return;
-        var manual = message.LogMessageId == 974
-            ? windows.NativeFinderInteracting || native.AdventurerPlateOpen()
-            : native.AdventurerPlateOpen();
-        if (preview.QuietLog(message.LogMessageId, DateTimeOffset.UtcNow, manual, quietListingError, quietPlateErrors))
-            message.PreventOriginal();
+        var generation = Volatile.Read(ref watchGeneration);
+        if (!disposed && Running && incoming.Count < 1000)
+            incoming.Enqueue((listing, generation, false));
     }
-    private void OnErrorToast(ref SeString message, ref bool isHandled)
-    {
-        if ((!Running && !passivePreview) || !framework.IsInFrameworkUpdateThread ||
-            !quietPlateToastMessages.TryGetValue(message.TextValue, out var id)) return;
-        var manual = native.AdventurerPlateOpen();
-        if (preview.QuietLog(id, DateTimeOffset.UtcNow, manual, false, quietPlateErrors)) isHandled = true;
-    }
-    private void OnFinderLifecycle(AddonEvent type, AddonArgs args)
-    {
-        if (!Running) return;
-        var hide = FinderVisibility.HideFinder(Running, showNativeFinder);
-        var quietOpen = openingFinder;
-        if (type == AddonEvent.PreShow && !quietOpen && framework.IsInFrameworkUpdateThread) ownsFinder = false;
-        if (!hide && !quietOpen) return;
-        if (type == AddonEvent.PreDraw && hide) { args.PreventOriginal(); Interlocked.Increment(ref finderBlockedDraws); }
-        if (type == AddonEvent.PreShow && args is AddonShowArgs quietShow) quietShow.SilenceOpenSoundEffect = true;
-        if (!framework.IsInFrameworkUpdateThread) { Interlocked.Increment(ref finderOffThreadEvents); return; }
-        if (type == AddonEvent.PreShow && args is AddonShowArgs) { finderShowEvents++; native.PrepareFinderShow(args.Addon.Address); }
-        else if (type is AddonEvent.PostShow or AddonEvent.PostSetup or AddonEvent.PreDraw)
-        {
-            if (hide) native.SetHidden(true);
-            if (type == AddonEvent.PostShow) { native.FinishFinderShow(args.Addon.Address); openingFinder = false; }
-            if (type == AddonEvent.PreDraw) { finderDrawEvents++; if (native.FinderRootVisible) finderVisibleDraws++; }
-        }
-    }
-    private void OnJoinLifecycle(AddonEvent type, AddonArgs args)
-    {
-        if (!Running) return;
-        var hidingDetail = args.AddonName == "LookingForGroupDetail" && FinderVisibility.HideDetail(Running, showNativeFinder, preview.SuppressDetail, Joining, NativeInspectionVisible);
-        if (hidingDetail)
-        {
-            if (type == AddonEvent.PreDraw) { args.PreventOriginal(); Interlocked.Increment(ref detailBlockedDraws); }
-            if (type == AddonEvent.PreShow && args is AddonShowArgs quietShow) quietShow.SilenceOpenSoundEffect = true;
-        }
-        if (!framework.IsInFrameworkUpdateThread)
-        {
-            if (hidingDetail) Interlocked.Increment(ref detailOffThreadEvents);
-            else if (joining is not null) Interlocked.Increment(ref finderOffThreadEvents);
-            return;
-        }
-        if (joining is not { } target) return;
-        if (type == AddonEvent.PostShow) native.FinishJoinShow(args.Addon.Address);
-        if (!native.OwnsJoinWindow(args.AddonName, args.Addon.Address, target.Listing.Id, joinStep == JoinStep.WaitForJoin)) return;
-        if (type == AddonEvent.PreShow && args is AddonShowArgs show)
-        { show.SilenceOpenSoundEffect = true; native.PrepareJoinShow(args.AddonName, args.Addon.Address); }
-        else if (type is AddonEvent.PostShow or AddonEvent.PostSetup or AddonEvent.PreDraw)
-            native.HideJoinWindow(args.AddonName, args.Addon.Address);
-    }
+
     private bool InDuty => dutyState.ContentFinderCondition.RowId != 0 || dutyState.IsDutyStarted ||
         conditions.Any(ConditionFlag.BoundByDuty, ConditionFlag.BoundByDuty56, ConditionFlag.BoundByDuty95);
     private bool SafeToMonitor() => client.IsLoggedIn && player.IsLoaded && !client.IsPvP && !InDuty && !conditions.Any(ConditionFlag.InCombat,
         ConditionFlag.BetweenAreas, ConditionFlag.BetweenAreas51, ConditionFlag.LoggingOut) && !native.DutyPrompt;
-    private bool SafeToJoin() => !monitoringSuspended && SafeToMonitor() && !conditions.Any(ConditionFlag.InDutyQueue, ConditionFlag.WaitingForDuty,
-        ConditionFlag.WaitingForDutyFinder, ConditionFlag.Occupied, ConditionFlag.OccupiedInCutSceneEvent,
-        ConditionFlag.WatchingCutscene, ConditionFlag.WatchingCutscene78, ConditionFlag.Crafting, ConditionFlag.Gathering) && !View.Party.Alliance;
+    private bool CanUseNativeFinder() => SafeToMonitor() && !conditions.Any(ConditionFlag.Occupied, ConditionFlag.OccupiedInCutSceneEvent,
+        ConditionFlag.WatchingCutscene, ConditionFlag.WatchingCutscene78, ConditionFlag.Crafting, ConditionFlag.Gathering);
+    private bool SafeToJoin() => Running && CanUseNativeFinder() &&
+        !conditions.Any(ConditionFlag.InDutyQueue, ConditionFlag.WaitingForDuty, ConditionFlag.WaitingForDutyFinder) && !View.Party.Alliance;
 
     private void Update(IFramework _)
     {
@@ -333,63 +268,53 @@ public sealed partial class Plugin : IDalamudPlugin
             try
             {
                 var previousParty = View.Party;
-                View = native.Capture();
+                var previousDetail = View.Detail;
+                View = PartyReady ? native.Capture() : NoView;
+                if (View.Detail != previousDetail) nextCollection = default;
+                NativeMenuInUse = Running && (!PartyReady || native.UiBusy(allowFinder: true));
                 var now = DateTimeOffset.UtcNow;
                 ObserveCurrentParty(previousParty, now, client.IsLoggedIn ? dutyState.ContentFinderCondition.RowId : 0);
-                if (Active && !Joining && (previousParty.InParty != View.Party.InParty || previousParty.Leader != View.Party.Leader || previousParty.PartyId != View.Party.PartyId))
-                { Alert.Reset(); Automation = false; Banners.Hide(); }
-                if (WatchRequested)
+                if (Active && !previousParty.SameGroup(View.Party))
+                {
+                    Alert.Reset(); TimedOffers = false; Banners.Hide();
+                }
+                if (Active)
                 {
                     var loggedIn = client.IsLoggedIn && !conditions[ConditionFlag.LoggingOut];
                     UpdateMonitoring(client.TerritoryType, loggedIn, loggedIn && InDuty, loggedIn && SafeToMonitor());
                 }
-                if (windows.DutyPreviewPending) windows.UpdateDutyPreview(now, NativePartyFinder.PullCountdownActive());
-                if (Active && Running) RefreshGearsets(now);
+                if (PartyReady && windows.DutyPreviewPending) windows.UpdateDutyPreview(now, NativePartyFinder.PullCountdownActive());
+                if (Running) RefreshGearsets(now);
                 while (actions.TryDequeue(out var action)) action();
-                if (monitoringSuspended) return;
+                if (monitoringSuspended && !InDuty) return;
                 if (!Running) { CollectManualWhenIdle(now); return; }
-                native.SetHidden(FinderVisibility.HideFinder(Running, showNativeFinder));
-                if (showNativeFinder || NativeInspectionVisible) native.SetManualDetailHidden(false);
-                else if (!Joining && preview.DetailOpen) native.SetManualDetailHidden(true);
-                var listingsChanged = false;
-                while (incoming.TryDequeue(out var message))
-                {
-                    var listing = message.Listing;
-                    if (collecting) { batch[listing.Id] = listing; batchEnded |= message.Segment == 0; }
-                    else { RememberListing(listing); listingsChanged = true; }
-                }
-                if (collecting && FinishListingBatch(now))
-                {
-                    listingsChanged = true;
-                    if (Settings.Debug) log.Debug("Party Scout refreshed: {Count} listings.", listings.Count);
-                }
-                if (listingsChanged || now >= nextEvaluation) { RebuildMatches(now); nextEvaluation = now.AddSeconds(1); }
-                if (CanStartSweep(now)) StartSweep(now); else TickProfileRefresh(now);
-                if (!Joining) { Collect(now); TickScan(now); }
-                if (windows.EditingSetup) { if (Joining) CancelJoin("Party switch cancelled. Check your party."); Alert.SuppressExisting(Matches); Banners.Hide(); }
-                else if (Joining) TickJoin(now);
-                else if (Active) UpdateAlert(now);
-                native.SetHidden(FinderVisibility.HideFinder(Running, showNativeFinder));
+                TickListings(now);
+                TickQueuedInspection(now);
+                if (now >= nextEvaluation) { RebuildMatches(now); nextEvaluation = now.AddSeconds(1); }
+                RefreshListings(now);
+                TickRemoteRosters(now);
+                Collect(now);
+                if (windows.EditingSetup) { Alert.SuppressExisting(Matches); Banners.Hide(); }
+                else UpdateAlert(now);
             }
             catch (Exception ex)
             {
-                Stop("Stopped after an error. See /xllog for Party Scout details.", true); ActionStatus(Status); log.Error(ex, "Party Scout monitor stopped.");
+                Stop("Stopped after an error. See /xllog for Party Scout details."); ActionStatus(Status); log.Error(ex, "Party Scout monitor stopped.");
             }
         }
     }
     private void RebuildMatches(DateTimeOffset now, bool announce = true)
     {
-        foreach (var id in listings.Where(kv => !SweepPolicy.ShowContact(kv.Value, now)).Select(kv => kv.Key).ToArray()) listings.Remove(id);
+        foreach (var id in listings.Where(kv => !Social.ListingRecent(kv.Value, now)).Select(kv => kv.Key).ToArray()) listings.Remove(id);
         CurrentListing = View.Party.InParty && View.Party.Leader != 0 ? listings.Values.FirstOrDefault(l => l.Fresh(now) && l.Leader == View.Party.Leader) : null;
         Match[] Ordered(IEnumerable<Match> matches) => matches
             .OrderByDescending(m => m.Rank).ThenByDescending(m => m.Score).ThenByDescending(m => m.Listing.Filled).ThenBy(m => m.Listing.Id).ToArray();
-        var retainRecent = WantsSweep;
         OverviewMatches = Active ? Ordered(listings.Values
-            .Select(listing => filter.Evaluate(listing, retainRecent ? listing.Seen : now)).OfType<Match>()) : [];
-        Matches = retainRecent ? OverviewMatches.Where(match => match.Listing.Fresh(now)).ToArray() : OverviewMatches;
-        var notify = announce && Active && !Joining && !windows.EditingSetup && Settings.Alerts && Settings.Toast;
+            .Select(listing => filter.Evaluate(listing, now, retainRecent: true)).OfType<Match>()) : [];
+        Matches = OverviewMatches.Where(match => match.Listing.Fresh(now)).ToArray();
+        var notify = announce && Active && !windows.EditingSetup && Settings.Alerts && Settings.Toast;
         Banners.Observe(notify ? Matches : OverviewMatches, View.Party.InParty ? View.Party.Leader : 0, now, notify);
-        OverviewListings = BrowseAll ? listings.Values.Where(filter.InEnabledDuties)
+        OverviewListings = BrowseAll ? listings.Values.Where(listing => listing.Recent(now) && !Settings.IsRecruiterHidden(listing.Leader, now) && filter.InEnabledDuties(listing))
             .Select(listing => (Listing: listing, Score: Jobs.Score(listing.JobsPresent.Take(listing.Total), Settings)))
             .OrderByDescending(entry => UsesJobPreferences ? entry.Listing.Filled : entry.Score)
             .ThenByDescending(entry => entry.Score).ThenByDescending(entry => entry.Listing.Filled)
@@ -398,35 +323,25 @@ public sealed partial class Plugin : IDalamudPlugin
     private void UpdateAlert(DateTimeOffset now)
     {
         var changed = Alert.Update(Matches.Where(m => m.Listing.Leader != View.Party.Leader), CurrentScore,
-            Active && (Settings.Alerts || Automation),
-            Automation && SafeToJoin() && now >= nextJoinAllowed, Settings.JoinDelay, now, View.CurrentJob, gearsetJobs);
-        if (changed && Settings.Alerts && Settings.Sound) NativePartyFinder.PlaySound(Settings.SoundId);
-        if (Alert.Deadline is { } deadline && now >= deadline && Alert.Target is { } match) BeginJoin(match, true, Alert.TargetJob);
+            Active && (Settings.Alerts || TimedOffers),
+            TimedOffers && SafeToJoin(), Settings.JoinDelay, now, View.CurrentJob, gearsetJobs);
+        if (changed && Settings.Alerts && Settings.Sound && !NativeMenuInUse) NativePartyFinder.PlaySound(Settings.SoundId);
     }
     private void ActionStatus(string message) { Status = message; statusUntil = DateTimeOffset.UtcNow.AddSeconds(12); }
     private void Draw() { lock (sync) { if (!disposed) windows.Draw(); } }
 
     public void Dispose()
     {
-        lock (sync) { disposed = true; Active = Automation = contactActive = false; while (actions.TryDequeue(out _)) { } }
-        framework.Update -= Update; pf.ReceiveListing -= Receive; chat.LogMessage -= OnLogMessage; toastGui.ErrorToast -= OnErrorToast; addonLifecycle.UnregisterListener(OnFinderLifecycle); addonLifecycle.UnregisterListener(OnJoinLifecycle);
+        lock (sync) { disposed = true; Active = TimedOffers = contactActive = false; while (actions.TryDequeue(out _)) { } }
+        framework.Update -= Update; pf.ReceiveListing -= Receive;
+        scanErrors.Dispose();
+        remoteListings.Dispose();
+        remoteRosters.Dispose();
+        memberLookup.Dispose();
         pi.UiBuilder.Draw -= Draw; pi.UiBuilder.OpenMainUi -= OpenMain; pi.UiBuilder.OpenConfigUi -= OpenSettings;
         bodyFont?.Dispose(); headingFont?.Dispose(); iconFont?.Dispose();
         commands.RemoveHandler("/partyscout"); runTests.UnregisterFunc(); listTests.UnregisterFunc();
         lookupCancellation?.Cancel(); companyCancellation?.Cancel();
-        void ReleaseNative()
-        {
-            FinishJoin(true);
-            preview.Quiet(() =>
-            {
-                native.FinishFinderShow(); native.SetHidden(false); native.SetManualDetailHidden(false);
-                if (ownsFinder && !windows.NativeFinderInteracting && !preview.DetailOpen) native.CloseFinder();
-                preview.Dispose(); native.RestoreHiddenInputs(); return true;
-            });
-            ownsFinder = openingFinder = profileRefreshPending = false;
-        }
-        if (framework.IsInFrameworkUpdateThread) ReleaseNative();
-        else framework.Run(ReleaseNative).GetAwaiter().GetResult();
         lookupTask?.GetAwaiter().GetResult(); companyTask?.GetAwaiter().GetResult(); lookupCancellation?.Dispose(); companyCancellation?.Dispose(); lookups.Clear(); lookups.Dispose();
     }
     private string Smoke(string json)
@@ -443,44 +358,30 @@ public sealed partial class Plugin : IDalamudPlugin
         {
             lock (sync)
             {
-                var page = native.Page();
-                return JsonSerializer.Serialize(new { ok = !disposed && (!Automation || Active && Running) && (!Joining || Active && Running) && (!Scanning || Running) && (!InDuty || !WatchRequested) &&
-                    (!preview.Busy || (Running || passivePreview) && (!Joining || joinStep == JoinStep.OpenTarget && !joinDetailRequested)),
-                test = "smoke", assemblySha256 = assemblyHash, uiLibrary = typeof(DalamudUi.Material).Assembly.GetName().Name,
-                fontsReady = FontsReady, fontsFailed = FontsFailed, frameworkThread = framework.IsInFrameworkUpdateThread,
-                active = Active, monitoringSuspended, automation = Automation, joining = Joining, nativeOpen = native.Capture().Open,
-                joinWaitingForScan = Joining && joinStep == JoinStep.OpenTarget && (collecting || preview.Busy),
-                hiddenByPlugin = native.Hidden, showNativeFinder, manualDetailHiddenByPlugin = native.ManualDetailHidden, ownsFinder, profileRefreshPending, matches = Matches.Length, displayedMatches = OverviewMatches.Length, cachedListings = listings.Count,
-                browseAll = BrowseAll, scopedListings = OverviewListings.Length,
-                profiles = Settings.Profiles.Count, enabledProfiles = Settings.EnabledProfiles.Count(), searchGroups = Settings.Groups.Count,
-                highEndDuties = DutyChoices.Count(d => d.HighEnd), editingSetup = windows.EditingSetup,
-                inDuty = InDuty, partyWindowOpen = windows.PartyOpen, partyInCompanion = windows.PartyInCompanion, companionPage = windows.CompanionPage,
-                dutyPreview = windows.DutyPreviewPending, currentPartyDutyKnown = CurrentParty is { Duty: > 0 },
-                currentPartyDescriptionCaptured = partyContext.Recruitment is { Description.Length: > 0 },
-                nativeDetailOverlay = NativeParty is not null, passivePreview,
-                plateRequestPending = preview.PlatePending, cachedMemberNames = preview.CachedNames,
+                return JsonSerializer.Serialize(new { ok = !disposed && (!ContactActive || Active) && (!TimedOffers || Running) && (!Scanning || Running) && (!InDuty || !Running),
+                    test = "smoke", assemblySha256 = assemblyHash, uiLibrary = typeof(DalamudUi.Material).Assembly.GetName().Name,
+                    fontsReady = FontsReady, fontsFailed = FontsFailed, frameworkThread = framework.IsInFrameworkUpdateThread,
+                    active = Active, monitoringSuspended, timedOffers = TimedOffers, nativeOpen = View.Open,
+                    inspectionPending = queuedInspection is not null || nativeInspectionPending is not null, matches = Matches.Length, displayedMatches = OverviewMatches.Length,
+                    cachedListings = listings.Count, browseAll = BrowseAll, scopedListings = OverviewListings.Length,
+                    profiles = Settings.Profiles.Count, enabledProfiles = Settings.EnabledProfiles.Count(), searchGroups = Settings.Groups.Count,
+                    highEndDuties = DutyChoices.Count(d => d.HighEnd), editingSetup = windows.EditingSetup,
+                    inDuty = InDuty, partyWindowOpen = windows.PartyOpen, partyInCompanion = windows.PartyInCompanion, companionPage = windows.CompanionPage,
+                    dutyPreview = windows.DutyPreviewPending, currentPartyDutyKnown = CurrentParty is { Duty: > 0 },
+                    currentPartyDescriptionCaptured = partyContext.Recruitment is { Description.Length: > 0 },
+                    nativeDetailObserved = NativeParty is not null, nativeRosterOpen = windows.NativeRosterOpen, cachedMemberNames = preview.CachedNames,
                     ribbonMode = windows.Mode.ToString(), design = Settings.Design.ToString(), mainOpen = windows.MainOpen, workspaceOpen = windows.WorkspaceOpen, theme = Settings.Theme.ToString(), bannerMatches = Banners.Current?.Count ?? 0, matchesWindowOpen = windows.MatchesOpen, searchesWindowOpen = windows.SearchesOpen,
-                previewOpen = preview.DetailOpen, previewMembers = Inspected?.Members.Length ?? 0,
-                resolvedMembers = Inspected?.Members.Count(m => m.Resolved) ?? 0, lookupBusy = LookupBusy,
-                collectedParties = preview.Parties.Count, currentMembers = CurrentParty?.Members.Length ?? 0,
-                summaryRosters = preview.SummaryRosters, detailRequests = preview.DetailRequests, plateRequests = preview.PlateRequests,
-                profileDetailRequests, contactDetailRequests, offPageDetailRequests,
-                earlyListingBatches = EarlyListingBatches, lastListingBatchMs = LastListingBatchMs,
-                scanning = Scanning, scanStatus = ScanStatus, scannedPages = scannedPages.Count,
-                scanStage, scanPage = page, scanPageListings = scanPageListingCount, lastBatchCount,
-                scanPageNeedsSnapshot,
-                scanAttemptedDetails = scanAttemptedDetails.Count, previewBusy = preview.Busy,
-                nativeFinderHovered = windows.NativeFinderHovered, nativeFinderInteracting = windows.NativeFinderInteracting, initialRefreshAttempts = InitialRefreshAttempts,
-                lastInitialRefreshAccepted = LastInitialRefreshAccepted,
-                scannedListings = socialListings.Count, scannedRosters = ScannedRosters,
-                contactWatch = ContactActive, companyMembers = companyRoster.Count, companyBusy = CompanyBusy, companyStatus, completedSweeps, lastSweepPages,
-                quietAudioAvailable = preview.QuietAudioAvailable, quietListingError, quietPlateErrors,
-                suppressedListingErrors = preview.SuppressedListingErrors, suppressedPlateErrors = preview.SuppressedPlateErrors,
-                suppressedSounds = preview.SuppressedSounds, passedThroughSounds = preview.PassedThroughSounds,
-                mutedSystemSounds = preview.MutedSystemSounds,
-                finderShowEvents, finderDrawEvents, finderVisibleDraws, finderOffThreadEvents,
-                finderBlockedDraws = Volatile.Read(ref finderBlockedDraws), detailBlockedDraws = Volatile.Read(ref detailBlockedDraws), detailOffThreadEvents = Volatile.Read(ref detailOffThreadEvents),
-                tomestoneConfigured = HasTomestone, ffLogsConfigured = HasFFLogs, previewAvailable = preview.Error is null,
+                    previewMembers = Inspected?.Members.Length ?? 0, resolvedMembers = Inspected?.Members.Count(m => m.Resolved) ?? 0, lookupBusy = LookupBusy,
+                    collectedParties = preview.Parties.Count, currentMembers = CurrentParty?.Members.Length ?? 0,
+                    summaryRosters = preview.SummaryRosters, listingRequests = ListingRequests, scanning = Scanning, scanStatus = ScanStatus,
+                    contactWatch = ContactActive, nearbyContactsInParties = NearbyContacts.Length, companyMembers = companyRoster.Count, companyBusy = CompanyBusy, companyStatus,
+                    remoteRosterRequests = RemoteRosterRequests, remoteRostersCollected = RemoteRostersCollected,
+                    backgroundRosterRepliesConsumed = remoteRosters.BackgroundRepliesConsumed,
+                    backgroundListingRequests = remoteListings.Requests, backgroundListingBatches = remoteListings.Completions,
+                    backgroundListingSegments = remoteListings.ConsumedSegments,
+                    suppressedListingErrors = scanErrors.SuppressedListingErrors, suppressedPlateErrors = scanErrors.SuppressedPlateErrors,
+                    memberNameRequests = memberLookup.Requests, memberNameReplies = memberLookup.Replies, memberNamesResolved = memberLookup.Resolved,
+                    tomestoneConfigured = HasTomestone, ffLogsConfigured = HasFFLogs,
                 filterValid = filter.Error is null, lastRefreshUtc = LastRefresh, debug = Settings.Debug });
             }
         }

@@ -10,8 +10,8 @@ namespace PartyScout;
 
 internal sealed partial class ScoutWindows(Plugin p)
 {
-    private enum CompanionView { Matches, SearchProfiles, Party, AllMatches, Listing, Contacts, ContactResults, ContactScan, Settings, Offer, EditSearch, ChooseDuty, NewGroup, DeleteSearch }
-    private enum SettingsPage { Alerts, Ranking, Display, PlayerData, Diagnostics }
+    private enum CompanionView { Matches, SearchProfiles, Party, AllMatches, Contacts, ContactResults, ContactScan, Settings, Offer, EditSearch, ChooseDuty, NewGroup, DeleteSearch }
+    private enum SettingsPage { Alerts, Ranking, Display, PlayerData, HiddenRecruiters, Diagnostics }
     private readonly Stack<CompanionView> companionBack = new();
     private bool dutyPartyPending, collapsedAfterDuty;
     private DateTimeOffset dutyPartyUntil;
@@ -20,14 +20,13 @@ internal sealed partial class ScoutWindows(Plugin p)
     internal bool PartyOpen => PartyInCompanion;
     internal bool MatchesOpen => WorkspaceOpen && companionView == CompanionView.AllMatches;
     internal bool SearchesOpen => WorkspaceOpen && companionView == CompanionView.SearchProfiles;
+    internal bool NativeRosterOpen { get; private set; }
+    internal HashSet<ulong> VisibleListings { get; } = [];
     internal string CompanionPage => companionView.ToString();
     internal bool MainOpen;
     internal bool WorkspaceOpen => MainOpen && Mode == RibbonMode.Open;
     internal bool EditingSetup => WorkspaceOpen && (companionView is CompanionView.EditSearch or CompanionView.ChooseDuty or CompanionView.NewGroup or CompanionView.DeleteSearch ||
         companionBack.Contains(CompanionView.EditSearch) || companionView == CompanionView.Settings && settingsTab == (int)SettingsPage.Alerts);
-    internal bool NativeFinderHovered { get; private set; }
-    internal bool NativeFinderInteracting => NativeFinderHovered || DateTimeOffset.UtcNow - lastFinderHover < TimeSpan.FromSeconds(2);
-    private DateTimeOffset lastFinderHover;
     internal RibbonMode Mode => DutyPreviewPending && p.CurrentParty is not null ? RibbonMode.Open : collapsedAfterDuty ? RibbonMode.Collapsed : C.WindowMode ?? RibbonMode.Collapsed;
     private int settingsTab = -1;
     private string dutySearch = "";
@@ -38,9 +37,8 @@ internal sealed partial class ScoutWindows(Plugin p)
     private Vector2 panelSize;
     private float panelContentHeight, panelHeightLimit;
     private CompanionView companionView;
-    private Listing? openedListing;
     private ulong autoOpenedOffer;
-    private Match? CurrentOffer => p.SwitchingTo ?? p.Alert.Target;
+    private Match? CurrentOffer => p.Alert.Target;
     private static readonly MaterialPalette Theme = WorkspaceTheme.Dark;
     private Vector4 Accent => Theme.Primary;
     private Vector4 Muted => Theme.TextSecondary;
@@ -106,11 +104,7 @@ internal sealed partial class ScoutWindows(Plugin p)
         if (companionView == CompanionView.AllMatches && p.BrowseAll) p.Post(() => p.SetBrowseAll(false));
         companionView = companionBack.TryPop(out var previous) ? previous : CompanionView.Matches;
     }
-    private void OpenListingPage(Listing listing)
-    {
-        openedListing = listing;
-        OpenCompanionPage(CompanionView.Listing);
-    }
+    private void OpenNativeListing(Listing listing) => p.Post(() => p.Inspect(listing));
     private void PageHeading(string title, Action? back = null)
     {
         if (Icon(FontAwesomeIcon.ArrowLeft, "back", "Back")) (back ?? BackToCompanion)();
@@ -120,11 +114,6 @@ internal sealed partial class ScoutWindows(Plugin p)
     internal void Draw()
     {
         using var font = p.BodyFont.Push();
-        var viewport = ImGui.GetMainViewport().Pos;
-        var detail = p.View.Detail;
-        NativeFinderHovered = p.View.Open && AnchorPlacement.FinderHovered(ImGui.GetMousePos(),
-            p.View.FinderPosition + viewport, p.View.FinderSize, (detail?.Position ?? Vector2.Zero) + viewport, detail?.Size ?? Vector2.Zero);
-        if (NativeFinderHovered) lastFinderHover = DateTimeOffset.UtcNow;
         using var chrome = WorkspaceTheme.PushWindowColors();
         using var colors = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero)
             .Push(ImGuiCol.FrameBgHovered, Theme.PrimaryHover with { W = .32f }).Push(ImGuiCol.FrameBgActive, Theme.PrimaryActive with { W = .30f })
@@ -155,11 +144,12 @@ internal sealed partial class ScoutWindows(Plugin p)
 
     private void DrawWindows()
     {
-        if (p.View.Open) Anchor();
-        FollowNativeParty();
+        VisibleListings.Clear();
+        NativeRosterOpen = DrawNativeRoster();
+        if (p.View.Open && !NativeRosterOpen) Anchor();
         if (companionView == CompanionView.Offer && CurrentOffer is null) BackToCompanion();
         if (p.Alert.Target is null) autoOpenedOffer = 0;
-        if (MainOpen && !EditingSetup && C.Alerts && C.OpenBetterMatch == true && p.Alert.Target is { } target && target.Listing.Id != autoOpenedOffer)
+        if (MainOpen && !p.NativeMenuInUse && !EditingSetup && C.Alerts && C.OpenBetterMatch == true && p.Alert.Target is { } target && target.Listing.Id != autoOpenedOffer)
         {
             autoOpenedOffer = target.Listing.Id;
             OpenCompanionPage(CompanionView.Offer);
@@ -180,7 +170,7 @@ internal sealed partial class ScoutWindows(Plugin p)
             ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoFocusOnAppearing))
         {
             ImGui.SetWindowFontScale(FontWindowScale);
-            if (ImGui.Button("##openPartyScout", size))
+            if (ScoutRowButton("##openPartyScout", size))
             {
                 if (Mode == RibbonMode.Collapsed) TogglePanel();
                 p.Post(p.Open);
@@ -276,9 +266,9 @@ internal sealed partial class ScoutWindows(Plugin p)
         .OrderByDescending(match.RankForJob).ThenBy(job => job)
         .Select(job => p.JobNames([job]) + (match.JobPreferences.ContainsKey(job) ? " ★" : "")));
 
-    private string OfferNotice() => p.Joining ? $"Joining as {p.JobNames([p.SwitchingJob])}…"
-        : p.Alert.Deadline is { } end ? $"Auto-join as {p.JobNames([p.Alert.TargetJob])} in {SecondsLeft(end)}s"
-        : "Better match found";
+    private string OfferNotice() => p.Alert.Deadline is not { } end ? "Better match found"
+        : DateTimeOffset.UtcNow >= end ? $"Ready to review as {p.JobNames([p.Alert.TargetJob])}"
+        : $"Review as {p.JobNames([p.Alert.TargetJob])} in {SecondsLeft(end)}s";
 
     private void DismissOffer()
     {
@@ -290,17 +280,18 @@ internal sealed partial class ScoutWindows(Plugin p)
     {
         var listing = target.Listing;
         var right = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
-        var rosterWidth = ImGui.CalcTextSize("Roster").X + 20 * Scale;
         PageHeading("Better match");
         if (companionView != CompanionView.Offer) return;
-        ImGui.SameLine(right - rosterWidth);
-        if (ScoutButton("Roster", new Vector2(rosterWidth, IconSide), small: true)) OpenListingPage(listing);
+        VisibleListings.Add(listing.Id);
+        if (listing.Leader != 0)
+        {
+            ImGui.SameLine(right - IconSide);
+            RecruiterMenu(listing, button: true);
+        }
 
         var job = p.Alert.Deadline.HasValue ? p.Alert.TargetJob : p.JoinJob(target);
-        var notice = p.Joining || p.Alert.Deadline.HasValue ? OfferNotice()
-            : !p.Active ? "Start Watch before joining."
-            : listing.Parties != 1 ? "Only standard parties can be joined."
-            : job == 0 ? "No matching job has a saved gear set." : null;
+        var notice = p.Alert.Deadline.HasValue ? OfferNotice()
+            : job != 0 ? $"Suggested job · {p.JobNames([job])}" : null;
         var font = ImGui.GetFontSize();
         var footer = IconSide + ImGui.GetStyle().ItemSpacing.Y + 4 * Scale;
         if (ImGui.BeginChild("OfferDetails", new Vector2(0, -footer), false))
@@ -317,18 +308,13 @@ internal sealed partial class ScoutWindows(Plugin p)
         }
         ImGui.EndChild();
 
-        var dismiss = p.Joining ? "Cancel switch" : p.Alert.Deadline.HasValue ? "Cancel auto-join" : "Dismiss";
-        if (ScoutButton(dismiss, small: true)) DismissOffer();
+        if (ScoutButton("Dismiss", small: true)) DismissOffer();
         ImGui.SameLine();
-        using (ImRaii.Disabled(!p.Active || p.Joining || job == 0 || listing.Parties != 1))
-        {
-            var label = p.View.Party.InParty ? "Leave & join" : "Join";
-            if (job != 0) label += $" as {p.JobNames([job])}";
-            if (ScoutButton(label, new Vector2(-1, IconSide), small: true, variant: MaterialButtonVariant.Contained))
-                p.Post(() => p.BeginJoin(target, selectedJob: job));
-        }
+        using (ImRaii.Disabled(!CanInspect(listing, DateTimeOffset.UtcNow)))
+            if (ScoutButton("Review in Party Finder", new Vector2(-1, IconSide), small: true, variant: MaterialButtonVariant.Contained))
+                OpenNativeListing(listing);
     }
-    private static readonly string[] SettingsSections = ["Alerts", "Ranking", "Display", "Player data", "Diagnostics"];
+    private static readonly string[] SettingsSections = ["Alerts", "Ranking", "Display", "Player data", "Hidden recruiters", "Diagnostics"];
 
     private void Settings()
     {
@@ -364,10 +350,10 @@ internal sealed partial class ScoutWindows(Plugin p)
                 }
                 SectionTitle("Notifications"); Notifications();
                 ImGui.Spacing(); ScoutDivider(); ImGui.Spacing();
-                SectionTitle("Auto-join");
+                SectionTitle("Timed offers");
                 ImGui.SetNextItemWidth(160 * Scale);
-                changed |= ScoutSlider("Seconds to respond", ref C.JoinDelay, 10, 300);
-                SecondaryText("Start Auto-join in the companion when you want it for this session. It can equip a gear set and leave your current party.");
+                changed |= ScoutSlider("Review delay (seconds)", ref C.JoinDelay, 10, 300);
+                SecondaryText("Timed offers count down to a review. Open the listing when you’re ready to join.");
                 break;
             case SettingsPage.Ranking:
                 SectionTitle("Role weights"); RankingSettings();
@@ -390,13 +376,16 @@ internal sealed partial class ScoutWindows(Plugin p)
             case SettingsPage.PlayerData:
                 SectionTitle("Player data"); SecondaryText("Leave a field blank to keep its saved credential."); Credentials();
                 break;
+            case SettingsPage.HiddenRecruiters:
+                HiddenRecruiterSettings();
+                break;
             case SettingsPage.Diagnostics:
                 void Diagnostics()
                 {
                     changed |= PreferenceSwitch("Debug diagnostics", ref C.Debug);
                     if (C.Debug)
                     {
-                        ImGui.TextWrapped($"Active: {p.Active} · Auto: {p.Automation} · Joining: {p.Joining}\nNative PF: {p.View.Open} · Last refresh: {p.LastRefresh:HH:mm:ss} UTC\nFilter: {p.FilterError ?? "valid"}");
+                        ImGui.TextWrapped($"Active: {p.Active} · Timed offers: {p.TimedOffers}\nNative PF: {p.View.Open} · Last refresh: {p.LastRefresh:HH:mm:ss} UTC\nFilter: {p.FilterError ?? "valid"}");
                         ImGui.TextWrapped(p.CollectionDiagnostics);
                         ImGui.TextDisabled(p.FontsReady ? "Text fonts ready." : p.FontsFailed ? "Text font unavailable; using a default font." : "Text fonts loading.");
                         ImGui.TextDisabled("Logs contain counts and errors; no player identity or listing text.");
@@ -424,12 +413,12 @@ internal sealed partial class ScoutWindows(Plugin p)
 
     private void Contacts()
     {
-        using (ImRaii.Disabled(!p.Active || p.Joining))
+        using (ImRaii.Disabled(!p.Active))
             if (Material.Button(p.ContactActive ? "Stop contact scan" : "Scan contacts", p.Textures, p.ContactActive ? "stop" : "play_arrow",
                 variant: MaterialButtonVariant.Outlined, buttonSize: MaterialButtonSize.Small)) p.Post(p.ContactActive ? p.StopScan : p.StartScan);
         ImGui.SameLine(); ImGui.TextDisabled(p.Active ? "Across all duties" : "Start Watch to scan contacts");
         if (p.ContactActive && p.View.Detail is not null)
-            SecondaryText("Checking the current PF page. The full contact sweep resumes when you close the listing.");
+            SecondaryText("Remote roster checks pause while a Party Finder listing is open.");
         ImGui.Spacing(); ScoutDivider(); ImGui.Spacing();
         SectionTitle("Who to watch");
         ContactSources();
@@ -450,16 +439,13 @@ internal sealed partial class ScoutWindows(Plugin p)
         ImGui.SetNextItemWidth(-1);
         Material.MaskedTextField("FFLogsSecret", "FFLogs client secret", ref ffLogsSecret, 4096);
 
-        using (ImRaii.Disabled(p.LookupBusy))
+        if (ScoutButton("Save credentials", variant: MaterialButtonVariant.Contained))
         {
-            if (ScoutButton("Save credentials", variant: MaterialButtonVariant.Contained))
-            {
-                var entered = new Credentials(tomestoneKey, ffLogsId, ffLogsSecret);
-                p.Post(() => p.SaveCredentials(entered)); tomestoneKey = ffLogsId = ffLogsSecret = "";
-            }
-            ImGui.SameLine(); if (ScoutButton("Forget", small: true)) p.Post(p.ForgetCredentials);
-            if (ScoutButton("Import from Passport Checker Reborn")) p.Post(p.ImportCredentials);
+            var entered = new Credentials(tomestoneKey, ffLogsId, ffLogsSecret);
+            p.Post(() => p.SaveCredentials(entered)); tomestoneKey = ffLogsId = ffLogsSecret = "";
         }
+        ImGui.SameLine(); if (ScoutButton("Forget", small: true)) p.Post(p.ForgetCredentials);
+        if (ScoutButton("Import from Passport Checker Reborn")) p.Post(p.ImportCredentials);
         if (p.CredentialStatus.Length > 0) ImGui.TextWrapped(p.CredentialStatus);
         SecondaryText("While Watch is active, matched parties and your current party are checked automatically with configured providers. Checks send names, home worlds and duty; results stay in memory. Private or missing records stay unavailable.");
     }

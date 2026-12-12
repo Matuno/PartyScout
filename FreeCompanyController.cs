@@ -37,7 +37,7 @@ public sealed partial class Plugin
                         !Settings.WatchFreeCompany || player.ContentId != owner) return;
                     companyRoster = members.Select(m => (m.Trim().ToUpperInvariant(), worldId)).ToHashSet();
                     companyStatus = $"FC public {companyRoster.Count} (Lodestone)";
-                    nextCompanyLookup = DateTimeOffset.UtcNow.AddHours(6); ResetSocialHits();
+                    nextCompanyLookup = DateTimeOffset.UtcNow.AddHours(6); InvalidateSocialHits();
                 });
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { }

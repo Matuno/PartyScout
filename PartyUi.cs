@@ -10,9 +10,13 @@ namespace PartyScout;
 
 internal sealed partial class ScoutWindows
 {
-    private string customName = "", worldSearch = "";
+    private string customName = "";
     private bool materialContactsExpanded;
-    private ushort customWorld;
+    private readonly AutocompleteState worldAutocomplete = new();
+    private MaterialSelectOption[]? worldOptions;
+    private int customWorld = -1;
+    private readonly MenuState recruiterMenu = new();
+    private uint recruiterMenuAnchor;
     private const float CompactSlotSize = 16;
     private const float SlotGap = 3;
     private static readonly Vector4[] RoleColors = [new(.28f, .48f, .92f, 1), new(.27f, .70f, .38f, 1), new(.85f, .29f, .32f, 1)];
@@ -39,11 +43,13 @@ internal sealed partial class ScoutWindows
     }
 
     private string EmptyMatchesMessage() => !p.Active ? "Watching is paused." :
-        C.EnabledProfiles.Any(profile => profile.Jobs.Count > 0) ? "No parties match your searches yet." :
-        "Enable a search with a duty and a playable job.";
+        p.MonitoringSuspended ? p.ScanStatus :
+        !C.EnabledProfiles.Any(profile => profile.Jobs.Count > 0) ? "Enable a search with a duty and a playable job." :
+        p.LastRefresh == default ? "Open Party Finder to receive listings." : "No parties match your searches yet.";
 
     private string OtherListingsStatus() => !p.Active ? "Start Watch to find other listings." :
-        p.Scanning ? "Looking for more listings…" : "No other listings for your enabled duties.";
+        p.MonitoringSuspended ? p.ScanStatus :
+        p.Scanning ? "Waiting for Party Finder listings…" : "No other observed listings for your enabled duties.";
 
     private void AllListingsDivider()
     {
@@ -62,7 +68,7 @@ internal sealed partial class ScoutWindows
     }
 
     private bool CanInspect(Listing listing, DateTimeOffset now) =>
-        p.Active && !p.Joining && listing.Expires > now;
+        p.Active && !p.MonitoringSuspended && !listing.Private && listing.Expires > now && !C.IsRecruiterHidden(listing.Leader, now);
 
     private (bool Yours, bool Better) MarkListing(Listing listing, Match? match, DateTimeOffset now)
     {
@@ -71,7 +77,7 @@ internal sealed partial class ScoutWindows
         return (yours, better);
     }
 
-    private void ListingSummary(Match match)
+    private void ListingSummary(Match match, string[] flags, int extraLines, float height)
     {
         var listing = match.Listing;
         var now = DateTimeOffset.UtcNow;
@@ -83,30 +89,41 @@ internal sealed partial class ScoutWindows
         var width = Math.Max(1, ImGui.GetContentRegionAvail().X);
         var lineHeight = ImGui.GetTextLineHeight();
         var padding = 8 * Scale;
-        var height = MatchRowHeight;
-        using (ImRaii.Disabled(!canInspect))
-        using (ImRaii.PushColor(ImGuiCol.Button, Theme.Paper).Push(ImGuiCol.ButtonHovered, Theme.Overlay))
-            if (ImGui.Button($"##party{listing.Id}", new Vector2(width, height))) OpenListingPage(listing);
+        if (ScoutRowButton($"##party{listing.Id}", new Vector2(width, height), !canInspect)) OpenNativeListing(listing);
         if (!ImGui.IsItemVisible()) return;
+        VisibleListings.Add(listing.Id);
         var min = ImGui.GetItemRectMin();
         var max = ImGui.GetItemRectMax();
         var fill = $"{listing.Filled}/{listing.Total}";
         var fillWidth = ImGui.CalcTextSize(fill).X;
         var left = min.X + 12 * Scale;
         var right = max.X - 12 * Scale;
-        var titlePos = PixelAligned(new Vector2(left, min.Y + (height - 2 * lineHeight) / 2));
-        var titleWidth = Math.Max(0, right - fillWidth - left - padding);
+        var titlePos = PixelAligned(new Vector2(left, min.Y + (height - (2 + extraLines) * lineHeight) / 2));
+        var flagRight = right - fillWidth - padding;
+        var titleRight = extraLines > 0 ? right : flags.Length == 0 ? flagRight : flagRight - ImGui.CalcTextSize(flags[0]).X - padding;
+        var descriptionPos = titlePos + new Vector2(0, (1 + extraLines) * lineHeight);
         var slots = CompactSlotLayout(listing.Total, (right - left) * .65f);
-        var slotPos = PixelAligned(new Vector2(right - slots.Width, titlePos.Y + (3 * lineHeight - CompactSlotSize * Scale) / 2));
+        var slotPos = PixelAligned(new Vector2(right - slots.Width, descriptionPos.Y + (lineHeight - CompactSlotSize * Scale) / 2));
         var drawing = ImGui.GetWindowDrawList();
         using (p.HeadingFont.Push())
-            drawing.AddText(titlePos, ImGui.GetColorU32(yours ? Accent : better ? Theme.Success : Theme.Text), Fit(title, titleWidth));
-        drawing.AddText(PixelAligned(new Vector2(right - fillWidth, titlePos.Y)), ImGui.GetColorU32(Muted), fill);
+            drawing.AddText(titlePos, ImGui.GetColorU32(yours ? Accent : better ? Theme.Success : Theme.Text), Fit(title, Math.Max(0, titleRight - left)));
+        var flagY = titlePos.Y + (extraLines > 0 ? lineHeight : 0);
+        for (var i = 0; i < flags.Length; i++)
+        {
+            var x = Math.Max(left, flagRight - ImGui.CalcTextSize(flags[i]).X);
+            drawing.AddText(PixelAligned(new Vector2(x, flagY + i * lineHeight)), ImGui.GetColorU32(Muted), flags[i]);
+        }
+        drawing.AddText(PixelAligned(new Vector2(right - fillWidth, flagY)), ImGui.GetColorU32(Theme.Text), fill);
         var descriptionWidth = right - left - (slots.Count > 0 ? slots.Width + padding : 0);
-        drawing.AddText(titlePos + new Vector2(0, lineHeight), ImGui.GetColorU32(Muted), Fit(description, Math.Max(0, descriptionWidth)));
+        drawing.AddText(descriptionPos, ImGui.GetColorU32(Muted), Fit(description, Math.Max(0, descriptionWidth)));
         if (canInspect && ImGui.IsItemHovered()) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
-        if (!ImGui.IsMouseHoveringRect(slotPos, slotPos + new Vector2(slots.Width, CompactSlotSize * Scale)))
-            ScoutTooltip("listingSummary" + listing.Id, $"{title} · {fill}\n{description}");
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) &&
+            !ImGui.IsMouseHoveringRect(slotPos, slotPos + new Vector2(slots.Width, CompactSlotSize * Scale)))
+        {
+            var labels = string.Join(" · ", RecruitmentLabels.For(listing));
+            ScoutTooltip("listingSummary" + listing.Id, labels.Length == 0 ? $"{title} · {fill}\n{description}" : $"{title} · {fill}\n{labels}\n{description}");
+        }
+        RecruiterMenu(listing);
         if (slots.Count > 0) DrawCompactSlotStrip(listing, match, slotPos, slots.Count);
     }
 
@@ -121,7 +138,7 @@ internal sealed partial class ScoutWindows
         else if (better) title = "↑ " + title;
         var stateId = ImGui.GetID("expanded");
         var expanded = ImGui.GetStateStorage().GetInt(stateId, match is not null ? 1 : 0) != 0;
-        Action? inspect = canInspect ? () => OpenListingPage(listing) : null;
+        Action? inspect = canInspect ? () => OpenNativeListing(listing) : null;
         if (Material.Accordion("party", title, $"{listing.Filled}/{listing.Total}", ref expanded, () =>
         {
             var detail = p.Collected(listing.Id);
@@ -157,6 +174,8 @@ internal sealed partial class ScoutWindows
             if (slots.Count > 0) DrawCompactSlotStrip(listing, match, PixelAligned(origin), slots.Count);
         }))
             ImGui.GetStateStorage().SetInt(stateId, expanded ? 1 : 0);
+        if (ImGui.IsItemVisible()) VisibleListings.Add(listing.Id);
+        RecruiterMenu(listing);
         ImGui.PopID();
     }
 
@@ -183,30 +202,52 @@ internal sealed partial class ScoutWindows
         Roster(detail); DataNotice();
     }
 
-    private void ListingPage()
+    private string RecruiterLabel(string name, ushort world)
     {
-        PageHeading("Party details");
-        if (openedListing is not { } listing) return;
-        var detail = p.Collected(listing.Id);
-        if (detail?.Recruitment is { } recent) listing = recent with { IsDuty = listing.IsDuty };
-        using (ImRaii.Disabled(!CanInspect(listing, DateTimeOffset.UtcNow)))
-            if (ScoutButton("Open in Party Finder", small: true, variant: MaterialButtonVariant.Outlined)) p.Post(() => p.Inspect(listing));
-        PartyHeading(p.DutyName(listing), $"{listing.Filled}/{listing.Total}");
-        if (listing.Description.Length > 0) ImGui.TextWrapped(listing.Description);
-        RecruitmentLine(listing);
-        ScoutDivider();
-        if (detail is null) SecondaryText("Waiting for party members…");
-        else { Roster(detail); DataNotice(); }
+        var host = string.IsNullOrWhiteSpace(name) ? "Recruiter" : name;
+        var worldName = p.WorldChoices.FirstOrDefault(choice => choice.Id == world).Name;
+        return string.IsNullOrEmpty(worldName) ? host : $"{host} @ {worldName}";
     }
 
-    private ulong followedNativeListing;
-    private void FollowNativeParty()
+    private void RecruiterMenu(Listing listing, bool button = false)
     {
-        if (p.View.Detail is not { } active) { followedNativeListing = 0; return; }
-        if (followedNativeListing == active.ListingId || p.NativeParty?.Recruitment is not { } listing) return;
-        followedNativeListing = active.ListingId;
-        if (!EditingSetup && (!WorkspaceOpen || companionView is CompanionView.Matches or CompanionView.AllMatches or CompanionView.Listing))
-            OpenListingPage(listing);
+        if (listing.Leader == 0) return;
+        using var id = ImRaii.PushId($"recruiter{listing.Id}");
+        var anchor = ImGui.GetID("recruiterOptions");
+        var opening = button ? Icon(FontAwesomeIcon.EllipsisH, "recruiterMenu", "Recruiter options") :
+            ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) && ImGui.IsMouseClicked(ImGuiMouseButton.Right);
+        if (opening)
+        {
+            recruiterMenuAnchor = anchor;
+            recruiterMenu.Open();
+        }
+        if (recruiterMenuAnchor != anchor) return;
+        var hidden = C.IsRecruiterHidden(listing.Leader, DateTimeOffset.UtcNow);
+        var heading = new MaterialMenuItem(RecruiterLabel(listing.Host, listing.HomeWorld)) { Heading = true };
+        var choice = Material.Menu("recruiterOptions", recruiterMenu, hidden
+            ? [heading, new("Unhide recruiter")]
+            : [heading, new("Hide listings for 24 hours"), new("Hide listings indefinitely")], width: 248);
+        if (choice == 1 && hidden) p.Post(() => p.UnhideRecruiter(listing.Leader));
+        else if (choice is 1 or 2) p.Post(() => p.HideRecruiter(listing, choice == 2));
+        if (!recruiterMenu.IsOpen) recruiterMenuAnchor = 0;
+    }
+
+    private void HiddenRecruiterSettings()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var entries = C.HiddenRecruiters.Where(entry => entry.Value.ActiveAt(now)).OrderBy(entry => entry.Value.Name).ToArray();
+        if (entries.Length == 0) { SecondaryText("No hidden recruiters."); return; }
+        var width = ImGui.CalcTextSize("Unhide").X + 20 * Scale;
+        var right = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - 16 * Scale;
+        foreach (var (recruiter, entry) in entries)
+        {
+            using var id = ImRaii.PushId(recruiter.ToString());
+            ImGui.AlignTextToFramePadding();
+            OneLine(RecruiterLabel(entry.Name, entry.World), Theme.Text, width + 20 * Scale);
+            ImGui.SameLine(right - width);
+            if (ScoutButton("Unhide", new Vector2(width, IconSide), small: true)) p.Post(() => p.UnhideRecruiter(recruiter));
+            SecondaryText(entry.Until is { } until ? $"Hidden until {until.ToLocalTime():g}" : "Hidden indefinitely");
+        }
     }
 
     private void SummaryLine(PartyDetail? detail, int occupied)
@@ -228,7 +269,7 @@ internal sealed partial class ScoutWindows
         if (diagnostics && C.Debug) ImGui.TextWrapped(p.LookupStatus);
     }
 
-    private void Roster(PartyDetail detail)
+    private void Roster(PartyDetail detail, bool membersOnly = false)
     {
         var listing = detail.Recruitment;
         var current = detail.Id == 0;
@@ -242,19 +283,27 @@ internal sealed partial class ScoutWindows
         ImGui.TableHeadersRow();
         for (var slot = 0; slot < roster.Length; slot++)
         {
-            ImGui.PushID(slot); ImGui.TableNextRow(); ImGui.TableSetColumnIndex(0);
             var unknownSlot = slot >= total;
             var member = roster[slot];
             var job = member?.Job ?? (!unknownSlot && !current && listing is not null ? listing.JobsPresent.ElementAtOrDefault(slot) : (byte)0);
             var mask = !unknownSlot && !current && listing is not null ? listing.Slots.ElementAtOrDefault(slot) : 0;
             var occupied = member is not null || job > 0;
+            if (membersOnly && !occupied) continue;
+            ImGui.PushID(slot); ImGui.TableNextRow(); ImGui.TableSetColumnIndex(0);
             var data = member is null ? null : p.DataFor(member, detail.Duty);
             Slot(job, mask, occupied, unknownSlot ? "Member's slot is unavailable" : occupied ? "Listed job: " + (job > 0 ? p.JobNames([job]) : "Unknown") : OpenJobs(mask));
             ImGui.TableSetColumnIndex(1);
             var relation = member is null ? SocialKind.None : p.Relation(member);
-            OneLine((relation != SocialKind.None ? "* " : "") + (member is null ? occupied ? "Identity pending" : "Open slot" : member.Resolved ? member.Name : member.State == NameState.Pending ? "Resolving…" : "Unavailable"),
-                relation != SocialKind.None ? Accent : occupied ? Theme.Text : Muted);
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip(member is { Resolved: true } ? $"{member.Name} @ {member.World}\n{(relation != SocialKind.None ? relation : "")}" : occupied ? "The game has not resolved this member’s identity." : OpenJobs(mask));
+            var named = member is { Name.Length: > 0 };
+            var label = member is null ? occupied ? "Identity pending" : "Open slot"
+                : named ? member.Name : p.MemberNamePending(member.Id) ? "Resolving…" : "Name unavailable";
+            OneLine((relation != SocialKind.None ? "* " : "") + label, relation != SocialKind.None ? Accent : occupied ? Theme.Text : Muted);
+            if (ImGui.IsItemHovered())
+            {
+                var tooltip = member is { Resolved: true } ? $"{member.Name} @ {member.World}\n{(relation != SocialKind.None ? relation : "")}"
+                    : named ? "Home world unavailable." : occupied ? "Party Finder supplies the member ID. A public profile or a known identity can supply the name and home world." : OpenJobs(mask);
+                ImGui.SetTooltip(tooltip);
+            }
             ImGui.TableSetColumnIndex(2);
             var average = RosterSummary.PlayerAverage(data);
             var value = data?.ParseError is null && data?.Parses is [{ Failed: false } part] ? part.Average : null;
@@ -308,10 +357,20 @@ internal sealed partial class ScoutWindows
 
     private void SlotStrip(Listing listing, PartyDetail? detail, Match? match, float slotSize = 22, int limit = 48, Vector2? origin = null)
     {
-        var profiles = match is null ? C.EnabledProfiles.Where(profile => profile.Targets(listing)).ToArray() : [];
-        var playableJobs = match?.PlayableJobs ?? profiles.SelectMany(profile => profile.Jobs).Distinct().Where(listing.Accepts).ToArray();
-        IReadOnlyCollection<uint> preferredJobs = match is not null ? match.JobPreferences.Keys :
-            profiles.SelectMany(profile => profile.PreferredJobs.Where(profile.Jobs.Contains)).Distinct().Where(listing.Accepts).ToArray();
+        var choices = match?.SlotChoices ?? [];
+        if (match is null)
+        {
+            ListingOpenings? openings = null;
+            foreach (var profile in C.EnabledProfiles.Where(profile => profile.Targets(listing)))
+            {
+                if (openings is null)
+                {
+                    openings = new(listing);
+                    choices = new SlotChoice[listing.Total];
+                }
+                openings.Add(profile, choices);
+            }
+        }
         for (var i = 0; i < Math.Min(limit, listing.Total); i++)
         {
             if (origin is null && i % 8 != 0) ImGui.SameLine(0, SlotGap * Scale);
@@ -319,13 +378,14 @@ internal sealed partial class ScoutWindows
             var job = member?.Job ?? (i < listing.JobsPresent.Length ? listing.JobsPresent[i] : (byte)0);
             var mask = i < listing.Slots.Length ? listing.Slots[i] : 0;
             var occupied = member is not null || job > 0;
-            var fit = SlotRoles.Fit(mask, occupied, playableJobs, preferredJobs);
+            var choice = i < choices.Length ? choices[i] : default;
+            var fit = occupied ? SlotFit.None : choice.Fit;
             var tooltip = member is { Resolved: true } ? member.Name + " · " + member.World :
                 job > 0 ? p.JobNames([job]) : member is not null ? "Occupied · job unavailable" : "Open: " + OpenJobs(mask);
             if (fit != SlotFit.None)
             {
-                tooltip += "\nEligible: " + p.JobNames(playableJobs.Where(j => (mask & Jobs.Mask(j)) != 0));
-                if (fit == SlotFit.Preferred) tooltip += "\nPreferred: " + p.JobNames(preferredJobs.Where(j => (mask & Jobs.Mask(j)) != 0));
+                tooltip += "\nEligible: " + p.JobNames(Jobs.InMask(choice.Playable));
+                if (fit == SlotFit.Preferred) tooltip += "\nPreferred: " + p.JobNames(Jobs.InMask(choice.Preferred));
             }
             ImGui.PushID(i);
             Slot(job, mask, occupied, tooltip, fit, slotSize, origin + new Vector2(i * (slotSize + SlotGap) * Scale, 0));
@@ -419,13 +479,11 @@ internal sealed partial class ScoutWindows
         var now = DateTimeOffset.UtcNow;
         var lineHeight = ImGui.GetTextLineHeight();
         var width = Math.Max(1, ImGui.GetContentRegionAvail().X);
-        using var colors = ImRaii.PushColor(ImGuiCol.Button, Theme.Paper).Push(ImGuiCol.ButtonHovered, Theme.Overlay);
         foreach (var party in parties)
         {
             var listing = party.First().Listing;
             var canInspect = CanInspect(listing, now);
-            using (ImRaii.Disabled(!canInspect))
-                if (ImGui.Button($"##contactParty{listing.Id}", new Vector2(width, party.Count() * rowHeight))) OpenListingPage(listing);
+            if (ScoutRowButton($"##contactParty{listing.Id}", new Vector2(width, party.Count() * rowHeight), !canInspect)) OpenNativeListing(listing);
             if (!ImGui.IsItemVisible()) continue;
 
             var min = ImGui.GetItemRectMin();
@@ -455,11 +513,25 @@ internal sealed partial class ScoutWindows
                 first = false;
             }
 
-            if (!ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) continue;
-            if (canInspect) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
-            var people = string.Join("\n", party.Select(hit => hit.Member.World.Length == 0 ? ContactName(hit) : $"{ContactName(hit)} @ {hit.Member.World}"));
-            ScoutTooltip($"contactParty{listing.Id}", $"{duty} · {fill}\n{people}");
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            {
+                if (canInspect) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+                var people = string.Join("\n", party.Select(hit => hit.Member.World.Length == 0 ? ContactName(hit) : $"{ContactName(hit)} @ {hit.Member.World}"));
+                ScoutTooltip($"contactParty{listing.Id}", $"{duty} · {fill}\n{people}");
+            }
+            RecruiterMenu(listing);
         }
+    }
+
+    private PreviewMember[] NearbyWithoutListing(SocialHit[] hits)
+    {
+        var listed = hits.Select(hit => hit.Member.Id).ToHashSet();
+        return p.NearbyContacts.Where(member => !listed.Contains(member.Id)).ToArray();
+    }
+
+    private void NearbyContactRows(IEnumerable<PreviewMember> nearby)
+    {
+        foreach (var member in nearby) OneLine($"{member.Name} · In a party nearby", Muted);
     }
 
     private void ContactSources()
@@ -475,8 +547,9 @@ internal sealed partial class ScoutWindows
     private void ContactScanDetails()
     {
         ImGui.TextWrapped(p.ScanStatus);
-        if (!p.QuietBackgroundAvailable) ImGui.TextWrapped("Some background sounds or errors cannot be muted on this game build.");
-        ImGui.TextDisabled($"Rosters {p.ScannedRosters}/{p.ScannedListings}");
+        ImGui.TextWrapped($"Rosters seen for {p.ScannedRosters} of {p.ScannedListings} received listings.");
+        ImGui.TextWrapped(p.RemoteRostersUnavailable ? "Remote roster checks are unavailable on this client. Open a listing to see its members."
+            : "Remote rosters are checked while FFXIV is in the background, using the current search.");
         ImGui.TextWrapped(p.SocialRosterStatus);
         using (ImRaii.Disabled(!p.ContactActive))
             if (ScoutButton("Refresh rosters", small: true, variant: MaterialButtonVariant.Outlined)) p.Post(p.RefreshSocialRosters);
@@ -487,20 +560,16 @@ internal sealed partial class ScoutWindows
         var fieldWidth = ImGui.CalcItemWidth();
         ImGui.SetNextItemWidth(fieldWidth); ScoutTextField("##CustomName", "Character name", ref customName, 64);
         ImGui.SetNextItemWidth(fieldWidth);
-        if (ImGui.BeginCombo("##CustomWorld", p.WorldChoices.FirstOrDefault(w => w.Id == customWorld).Name ?? "Home world…"))
-        {
-            ImGui.SetNextItemWidth(-1);
-            ScoutTextField("##WorldSearch", "Search worlds…", ref worldSearch, 80);
-            foreach (var world in p.WorldChoices.Where(w => w.Name.Contains(worldSearch, StringComparison.OrdinalIgnoreCase)))
-                if (ImGui.Selectable(world.Name, world.Id == customWorld)) customWorld = world.Id;
-            ImGui.EndCombo();
-        }
-        using (ImRaii.Disabled(string.IsNullOrWhiteSpace(customName) || customWorld == 0 || C.CustomFriends.Count >= 512))
+        worldOptions ??= p.WorldChoices.Select(world => new MaterialSelectOption(world.Name)).ToArray();
+        Material.Autocomplete("##CustomWorld", worldOptions, worldAutocomplete, ref customWorld, small: true, placeholder: "Home world");
+        var homeWorld = customWorld >= 0 && customWorld < p.WorldChoices.Length && worldOptions[customWorld].Label == worldAutocomplete.Text
+            ? p.WorldChoices[customWorld].Id : (ushort)0;
+        using (ImRaii.Disabled(string.IsNullOrWhiteSpace(customName) || homeWorld == 0 || C.CustomFriends.Count >= 512))
             if (ScoutButton("Add contact", small: true, variant: MaterialButtonVariant.Outlined))
             {
                 var name = customName.Trim();
-                if (!C.CustomFriends.Any(w => w.World == customWorld && w.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
-                { C.CustomFriends.Add(new WatchedPlayer { Name = name, World = customWorld }); p.Post(p.Save); }
+                if (!C.CustomFriends.Any(w => w.World == homeWorld && w.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+                { C.CustomFriends.Add(new WatchedPlayer { Name = name, World = homeWorld }); p.Post(p.Save); }
                 customName = "";
             }
         foreach (var person in C.CustomFriends.ToArray())

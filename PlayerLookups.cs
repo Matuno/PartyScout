@@ -71,8 +71,12 @@ internal sealed class PlayerLookups : IDisposable
             var entries = new List<(string Name, string World, ulong Company)>();
             for (var page = 1; page <= pages; page++)
             {
-                if (page > 1) { await Pause().ConfigureAwait(false); html = await Fetch(search + "&page=" + page).ConfigureAwait(false); }
-                if (LodestoneRoster.Pagination(html, page, 1000) != (pages, total)) throw new InvalidDataException("Character search changed while loading.");
+                if (page > 1)
+                {
+                    await Pause().ConfigureAwait(false);
+                    html = await Fetch(search + "&page=" + page).ConfigureAwait(false);
+                    if (LodestoneRoster.Pagination(html, page, 1000) != (pages, total)) throw new InvalidDataException("Character search changed while loading.");
+                }
                 entries.AddRange(LodestoneRoster.CharacterPage(html));
             }
             var exact = entries.Where(e => e.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && e.World.Equals(world, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -88,8 +92,12 @@ internal sealed class PlayerLookups : IDisposable
         for (var page = 1; page <= memberPages; page++)
         {
             var html = first;
-            if (page > 1) { await Pause().ConfigureAwait(false); html = await Fetch(basePath + page).ConfigureAwait(false); }
-            if (LodestoneRoster.Pagination(html, page, 512) != (memberPages, memberTotal)) throw new InvalidDataException("The free company roster changed while loading.");
+            if (page > 1)
+            {
+                await Pause().ConfigureAwait(false);
+                html = await Fetch(basePath + page).ConfigureAwait(false);
+                if (LodestoneRoster.Pagination(html, page, 512) != (memberPages, memberTotal)) throw new InvalidDataException("The free company roster changed while loading.");
+            }
             members.AddRange(LodestoneRoster.MemberPage(html));
         }
         var names = members.Select(m => m.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();

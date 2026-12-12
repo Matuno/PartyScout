@@ -33,7 +33,7 @@ public static class AnchorPlacement
     }
 
     public static bool TryPlace(Vector2 finder, Vector2 finderSize, Vector2 viewport, Vector2 viewportSize,
-        Vector2 buttonSize, float gap, out Vector2 position)
+        Vector2 buttonSize, float gap, out Vector2 position, Vector2? obstruction = null, Vector2 obstructionSize = default)
     {
         position = default;
         if (viewportSize.X < buttonSize.X || viewportSize.Y < buttonSize.Y) return false;
@@ -43,9 +43,16 @@ public static class AnchorPlacement
         foreach (var candidate in candidates)
         {
             var p = Vector2.Clamp(candidate, viewport, viewport + viewportSize - buttonSize);
-            if (p.X >= end.X + gap || p.X + buttonSize.X <= finder.X - gap ||
-                p.Y >= end.Y + gap || p.Y + buttonSize.Y <= finder.Y - gap)
+            bool Outside(Vector2 start, Vector2 bounds) => p.X >= bounds.X + gap || p.X + buttonSize.X <= start.X - gap ||
+                p.Y >= bounds.Y + gap || p.Y + buttonSize.Y <= start.Y - gap;
+            if (Outside(finder, end) && (obstruction is not { } other || Outside(other, other + obstructionSize)))
             { position = p; return true; }
+        }
+        if (obstruction is { } block)
+        {
+            var start = Vector2.Min(finder, block);
+            var bounds = Vector2.Max(end, block + obstructionSize) - start;
+            return TryPlace(start, bounds, viewport, viewportSize, buttonSize, gap, out position);
         }
         return false;
     }

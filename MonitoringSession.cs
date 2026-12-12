@@ -7,37 +7,34 @@ public sealed partial class Plugin
     private uint territory;
     private volatile bool monitoringSuspended;
     internal bool MonitoringSuspended => monitoringSuspended;
-    private bool WatchRequested => Active || ContactActive;
-    private bool Running => WatchRequested && !monitoringSuspended;
+    private bool Running => Active && !monitoringSuspended;
 
     private void StartEngine()
     {
-        passivePreview = false;
-        listings.Clear(); batch.Clear(); Matches = []; OverviewMatches = []; OverviewListings = []; collecting = false;
+        Interlocked.Increment(ref watchGeneration);
+        listings.Clear(); Matches = []; OverviewMatches = []; OverviewListings = [];
         while (incoming.TryDequeue(out _)) { }
-        nextRefresh = nextSweepRestart = default;
-        preview.Start(); native.SetHidden(FinderVisibility.HideFinder(Running, showNativeFinder));
-        Status = "Connecting to Party Finder…";
+        nextEvaluation = LastRefresh = default;
+        Status = ScanStatus = "Open Party Finder to receive listings.";
         pf.ReceiveListing += Receive;
     }
 
     private void UpdateMonitoring(uint currentTerritory, bool loggedIn, bool inDuty, bool available)
     {
-        if (!WatchRequested) return;
-        if (!loggedIn || inDuty)
+        if (!loggedIn)
         {
-            Stop(inDuty ? "Stopped for duty." : "Stopped on logout.", closeNative: true);
+            Stop("Stopped on logout.");
             return;
         }
 
         var changedTerritory = territory != currentTerritory;
         territory = currentTerritory;
-        if (!available || (changedTerritory && !monitoringSuspended))
+        if (inDuty || !available || (changedTerritory && !monitoringSuspended))
         {
             if (monitoringSuspended) return;
             monitoringSuspended = true;
             Alert.Clear(); Banners.Hide();
-            StopWatchWork("Watch will resume when Party Finder is available.", closeNative: false);
+            StopWatchWork(inDuty ? "Watch will resume after the duty." : "Watch will resume when Party Finder is available.");
             return;
         }
         if (!monitoringSuspended) return;
@@ -45,36 +42,36 @@ public sealed partial class Plugin
         StartEngine();
     }
 
-    internal void Stop(string reason, bool closeNative = false)
+    internal void Stop(string reason)
     {
-        var wasWatching = WatchRequested;
         Active = contactActive = BrowseAll = monitoringSuspended = false;
         Alert.Reset(); Banners.Reset();
         ClearCompanyRoster();
-        StopWatchWork(reason, closeNative && wasWatching);
+        StopWatchWork(reason);
     }
 
-    private void StopWatchWork(string reason, bool closeNative)
+    private void StopWatchWork(string reason)
     {
-        FinishJoin(true);
-        Automation = false;
+        TimedOffers = false;
         if (CompanyBusy) CancelCompanyLookup();
         Matches = []; OverviewMatches = []; OverviewListings = []; CurrentListing = null;
         CancelLookups(clearCache: true, keepPartyData: true);
-        collecting = false;
         pf.ReceiveListing -= Receive;
-        preview.Quiet(() =>
-        {
-            native.FinishFinderShow(); native.SetHidden(false); native.SetManualDetailHidden(false);
-            if (closeNative) native.Close();
-            else if (ownsFinder && !windows.NativeFinderInteracting && !preview.DetailOpen) native.CloseFinder();
-            preview.Stop(); native.RestoreHiddenInputs(); return true;
-        });
-        ownsFinder = openingFinder = profileRefreshPending = passivePreview = false;
-        Scanning = scanPageNeedsSnapshot = false; socialListings.Clear(); ResetSocialHits(); scanPageListingCount = 0; scanAttemptedDetails.Clear(); socialCollectionQueue.Clear(); scannedPages.Clear();
+        Interlocked.Increment(ref watchGeneration);
+        preview.Clear();
+        remoteListings.Cancel(clearSearch: true);
+        remoteRosters.Cancel();
+        remainingRosterRequests = 0;
+        rosterAttempts.Clear();
+        capturedDetail = null;
+        NearbyContacts = [];
+        cachedSocialHits = [];
+        InvalidateSocialHits();
+        if (nextListingRequest < listingRequestUntil) nextListingRequest = listingRequestUntil;
+        listingRequestUntil = default;
         statusUntil = default;
         Status = ScanStatus = reason;
-        listings.Clear(); batch.Clear();
+        listings.Clear();
         while (incoming.TryDequeue(out _)) { }
     }
 }

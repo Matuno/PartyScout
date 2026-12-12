@@ -4,269 +4,266 @@ namespace PartyScout;
 
 public sealed partial class Plugin
 {
-    private readonly Dictionary<ulong, Listing> socialListings = [];
-    private readonly HashSet<ulong> scanAttemptedDetails = [];
-    private readonly CollectionQueue socialCollectionQueue = new();
-    private readonly HashSet<string> scannedPages = [];
-    private bool scanPageNeedsSnapshot, ownsFinder, profileRefreshPending, batchEnded;
-    private volatile bool openingFinder;
-    private int scanStage, completedSweeps, lastSweepPages, scanPageListingCount;
-    private string previousPage = "";
-    private DateTimeOffset nextScanStep, scanUntil, pageUntil, scanPageDeadline, nextSweepRestart, nextSocialHits, scanReadyUntil, refreshAttemptUntil, scanBlockedSince;
-    private DateTimeOffset profileRefreshUntil, nextProfileAttempt;
-    private DateTimeOffset batchStarted;
-    internal int EarlyListingBatches { get; private set; }
-    internal double LastListingBatchMs { get; private set; }
+    private const int RostersPerBatch = 2;
+    private DateTimeOffset nextSocialHits, nextListingRequest, listingRequestUntil;
+    private DateTimeOffset nextRemoteRoster, nextRosterBatch;
+    private int remainingRosterRequests;
+    private bool independentListingRefresh;
+    private readonly Dictionary<ulong, DateTimeOffset> rosterAttempts = [];
     private SocialHit[] cachedSocialHits = [];
-    internal bool Scanning { get; private set; }
+    internal PreviewMember[] NearbyContacts { get; private set; } = [];
+    internal bool Scanning => listingRequestUntil != default;
+    private bool NativeRefreshPending => Scanning && !independentListingRefresh;
     internal bool BrowseAll { get; private set; }
-    private bool WantsSweep => ContactActive || BrowseAll;
-    private bool CanStartSweep(DateTimeOffset now) => Running && WantsSweep && now >= nextSweepRestart && !Scanning && !collecting &&
-        !Joining && !profileRefreshPending && !preview.Busy && nativeInspectionPending is null && !NativeInspectionVisible &&
-        !windows.NativeFinderInteracting && !preview.DetailOpen && !native.AdventurerPlateOpen();
-    internal string ScanStatus { get; private set; } = "Contact scanning is paused.";
-    internal int InitialRefreshAttempts { get; private set; }
-    internal bool? LastInitialRefreshAccepted { get; private set; }
-    internal int ScannedListings => socialListings.Count;
-    internal int ScannedRosters => socialListings.Keys.Count(preview.Parties.ContainsKey);
-    private void ResetSocialHits() { cachedSocialHits = []; nextSocialHits = default; }
-    private void OpenFinderForWork()
+    internal string ScanStatus { get; private set; } = "Start Watch to read Party Finder listings.";
+    internal int ListingRequests { get; private set; }
+    internal int RemoteRosterRequests { get; private set; }
+    internal int RemoteRostersCollected { get; private set; }
+    internal bool RemoteRostersUnavailable => remoteRosters.Unavailable;
+    internal int ScannedListings => listings.Count;
+    internal int ScannedRosters => listings.Keys.Count(preview.Parties.ContainsKey);
+    private void InvalidateSocialHits() => nextSocialHits = default;
+
+    private IEnumerable<Listing> DisplayedListings() => OverviewMatches.Select(match => match.Listing)
+        .Concat(OverviewListings).DistinctBy(listing => listing.Id);
+
+    private void RefreshListings(DateTimeOffset now)
     {
-        if (native.FinderActive) return;
-        openingFinder = true;
-        if (preview.Quiet(native.Open)) ownsFinder = true;
-        else openingFinder = false;
-    }
-    private void CloseFinderIfIdle(DateTimeOffset now)
-    {
-        if (!ownsFinder) return;
-        if (!native.FinderActive && !openingFinder) { ownsFinder = false; return; }
-        var detailOpen = preview.DetailOpen;
-        if (windows.NativeFinderInteracting || detailOpen && native.FinderRootVisible) { ownsFinder = false; return; }
-        if (Scanning || collecting || profileRefreshPending || Joining || detailOpen ||
-            native.AdventurerPlateOpen() || !preview.CanPrefetch(now)) return;
-        preview.Quiet(() => { native.CloseFinder(); return true; });
-        ownsFinder = openingFinder = false;
-    }
-    private void TickProfileRefresh(DateTimeOffset now)
-    {
-        if (!Active || !Running || Scanning || collecting || Joining || preview.Busy || now < nextRefresh ||
-            nativeInspectionPending is not null || windows.NativeFinderInteracting || native.AdventurerPlateOpen()) return;
-        // A summary request preserves the viewed listing. Reopening its finder can steal focus.
-        if (preview.DetailOpen)
+        if (Scanning || remoteRosters.Pending(now) || nativeInspectionPending is not null || now < nextListingRequest) return;
+        if (!SafeToMonitor()) return;
+        var path = remoteListings.Path();
+        if (path == ListingRefreshPath.Wait || path == ListingRefreshPath.Native && !native.CanRefresh())
         {
-            if (WantsSweep) ScanStatus = "Refreshing the current PF page while the listing is open.";
-            if (!native.FinderActive) return;
+            nextListingRequest = now.AddSeconds(1);
+            return;
         }
-        else if (NativeInspectionVisible) return;
-        if (!profileRefreshPending)
+        if (!scanErrors.Enable())
         {
-            profileRefreshPending = true; profileRefreshUntil = now.AddSeconds(15); nextProfileAttempt = now.AddMilliseconds(500);
-            OpenFinderForWork();
+            nextListingRequest = DateTimeOffset.MaxValue;
+            ScanStatus = "Background refresh unavailable. Open Party Finder to receive listings.";
+            return;
         }
-        if (now >= profileRefreshUntil)
-        { profileRefreshPending = false; nextRefresh = now.AddSeconds(10); return; }
-        if (now < nextProfileAttempt) return;
-        if (!native.FinderActive) { OpenFinderForWork(); nextProfileAttempt = now.AddSeconds(2); return; }
-        if (!native.FinderReady) return;
-        nextProfileAttempt = now.AddSeconds(2);
-        if (!preview.Quiet(native.Refresh)) return;
-        profileRefreshPending = false; collecting = true; batchEnded = false; batchStarted = now; collectingUntil = now.AddSeconds(3);
-        nextRefresh = now.AddSeconds(10); batch.Clear();
+        nextListingRequest = now.AddSeconds(3);
+        listingRequestUntil = now.AddSeconds(5);
+        independentListingRefresh = path == ListingRefreshPath.Independent;
+        ScanStatus = "Waiting for Party Finder listings…";
+        ListingRequests++;
+        if (!(independentListingRefresh ? remoteListings.Request() : native.Refresh()))
+        {
+            listingRequestUntil = default;
+            nextListingRequest = now.AddSeconds(30);
+            ScanStatus = "Refresh unavailable. Open Party Finder to browse listings.";
+        }
     }
-    private bool FinishListingBatch(DateTimeOffset now)
+
+    private bool SuppressFinderError(DateTimeOffset now)
     {
-        if (now < collectingUntil && !batchEnded) return false;
-        var page = native.Page();
-        var visible = native.PageListingIds();
-        var count = batch.Keys.Count(visible.Contains);
-        var pageReady = page is not null && (!Scanning || page.Area == 0 && page.Category == 0 &&
-            (scanStage != 2 || PageKey(page) != previousPage));
-        var pageComplete = pageReady && count >= page!.ExpectedListings;
-        var complete = pageComplete && page!.ExpectedListings > 0 && batchEnded && count == batch.Count;
-        if (!complete && now < collectingUntil) return false;
-        if (Scanning && scanPageNeedsSnapshot && !pageComplete && now < pageUntil)
-        { collectingUntil = now.AddSeconds(1); return false; }
-        if (complete && now < collectingUntil) EarlyListingBatches++;
-        LastListingBatchMs = (now - batchStarted).TotalMilliseconds;
-        lastBatchCount = Scanning && scanPageNeedsSnapshot ? count : batch.Count;
-        if (Scanning && scanPageNeedsSnapshot) scanPageListingCount = count;
-        foreach (var listing in batch.Values) RememberListing(listing);
-        batch.Clear(); collecting = false; LastRefresh = now;
-        if (Scanning && scanPageNeedsSnapshot) nextScanStep = now.AddSeconds(1);
+        if (nativeInspectionPending is not null || !native.FinderIdle() || remoteRosters.ManualRequestPending(now)) return false;
+        if (now >= listingRequestUntil) return remoteRosters.SuppressError(now);
+        if (!remoteRosters.AwaitingReply(now))
+        {
+            remoteListings.Cancel();
+            listingRequestUntil = default;
+            ScanStatus = "Party Finder listings couldn’t be refreshed.";
+        }
         return true;
     }
-    private void RememberListing(Listing listing)
+
+    private void TickListings(DateTimeOffset now)
     {
-        preview.ObserveListing(listing);
-        if (listings.Count >= 1000 && !listings.ContainsKey(listing.Id))
-            listings.Remove(listings.MinBy(kv => kv.Value.Seen).Key);
-        listings[listing.Id] = listing;
-        if (!ContactActive) return;
-        if (socialListings.Count >= 1000 && !socialListings.ContainsKey(listing.Id))
-            socialListings.Remove(socialListings.MinBy(kv => kv.Value.Seen).Key);
-        socialListings[listing.Id] = listing;
-    }
-    internal SocialHit[] SocialHits
-    {
-        get
+        var changed = false;
+        var finalSegment = false;
+        while (incoming.TryDequeue(out var message))
         {
-            var now = DateTimeOffset.UtcNow;
-            if (now < nextSocialHits) return cachedSocialHits;
-            nextSocialHits = now.AddSeconds(1);
-            var hits = new List<SocialHit>();
-            foreach (var listing in socialListings.Values.Where(l => SweepPolicy.ShowContact(l, now)))
-            {
-                var detail = preview.Parties.TryGetValue(listing.Id, out var cached) && CollectionQueue.Compatible(listing, cached) ? cached : null;
-                var members = detail?.Members ?? [new PreviewMember(listing.Leader, 0, listing.Host, WorldChoices.FirstOrDefault(w => w.Id == listing.HomeWorld).Name ?? "", "", NameState.Resolved) { WorldId = listing.HomeWorld }];
-                foreach (var original in members)
-                {
-                    var member = original;
-                    if (!member.Resolved && socialPeople.TryGetValue(member.Id, out var known))
-                    {
-                        var worldName = WorldChoices.FirstOrDefault(w => w.Id == known.World).Name ?? "";
-                        if (known.Name.Length > 0)
-                            member = member with { Name = known.Name, World = worldName, WorldId = known.World,
-                                State = worldName.Length > 0 ? NameState.Resolved : member.State };
-                    }
-                    var kind = Relation(member);
-                    var seen = Social.LastSeen(listing, detail, member);
-                    if (kind != SocialKind.None && Social.Recent(seen, now)) hits.Add(new SocialHit(listing, member, kind, seen));
-                }
-            }
-            cachedSocialHits = hits.OrderBy(h => h.Member.Name).ThenBy(h => h.Listing.Id).ToArray();
-            return cachedSocialHits;
+            if (message.Generation != watchGeneration || !message.Listing.Fresh(now)) continue;
+            finalSegment |= message.FinalSegment;
+            changed |= RememberListing(message.Listing);
         }
+        var finished = remoteListings.TakeCompleted();
+        if (finalSegment || finished)
+            nextEvaluation = now;
+        if (finished || finalSegment && NativeRefreshPending)
+        {
+            listingRequestUntil = default;
+            if (finished) LastRefresh = now;
+            ScanStatus = "Watching listings received by the game.";
+        }
+        if (changed)
+        {
+            LastRefresh = now;
+            if (!Scanning) ScanStatus = "Watching listings received by the game.";
+            InvalidateSocialHits();
+            if (Settings.Debug) log.Debug("Party Scout observed listings. Cached listings: {Count}.", listings.Count);
+        }
+        if (Scanning && now >= listingRequestUntil)
+        {
+            remoteListings.Cancel();
+            listingRequestUntil = default;
+            nextListingRequest = now.AddSeconds(25);
+            ScanStatus = "Refresh did not finish. Open Party Finder to browse available pages.";
+        }
+    }
+
+    private void TickRemoteRosters(DateTimeOffset now)
+    {
+        var (response, timely) = remoteRosters.Take();
+        if (timely) nextRemoteRoster = default;
+        if (response is { Recruitment: { } recruitment } &&
+            response.Id != View.Detail?.ListingId && response.Id != nativeInspectionPending?.Id &&
+            listings.TryGetValue(response.Id, out var summary) && Social.SameListing(summary, recruitment) &&
+            !summary.Private && summary.Parties == 1 && recruitment.Fresh(now) && !Settings.IsRecruiterHidden(recruitment.Leader, now))
+        {
+            if (preview.Store(WithSummaryDuty(response)))
+            {
+                preview.ObserveListing(summary, capturedDetail?.ListingId ?? 0);
+                RemoteRostersCollected++;
+                InvalidateSocialHits();
+                if (HasTomestone || HasFFLogs) nextCollection = default;
+                if (Settings.Debug) log.Debug("Party Scout collected a remote roster. Rosters collected: {Count}.", RemoteRostersCollected);
+            }
+        }
+
+        if (now < nextRemoteRoster || Scanning || !remoteRosters.Ready(now) || nativeInspectionPending is not null || !SafeToMonitor() ||
+            remainingRosterRequests == 0 && now < nextRosterBatch) return;
+
+        bool Eligible(Listing listing)
+        {
+            if (!listing.Fresh(now) || listing.Private || listing.Parties != 1 || listing.Leader == View.Party.Leader ||
+                listing.Id == View.Detail?.ListingId || listing.Id == capturedDetail?.ListingId ||
+                listing.Filled <= 1 || Settings.IsRecruiterHidden(listing.Leader, now)) return false;
+            var detail = preview.Parties.GetValueOrDefault(listing.Id);
+            if (detail is not null && now - detail.Collected < TimeSpan.FromMinutes(2) &&
+                Inspection.RosterMatches(listing, detail.Recruitment) &&
+                (detail.HasAllMembers || !detail.MembershipInferred))
+                return false;
+            var tried = rosterAttempts.GetValueOrDefault(listing.Id);
+            return now - tried >= TimeSpan.FromMinutes(2) || detail?.Collected > tried;
+        }
+        var target = DisplayedListings().Where(Eligible).MinBy(listing => (
+            !windows.VisibleListings.Contains(listing.Id),
+            preview.Parties.GetValueOrDefault(listing.Id)?.HasAllMembers == true,
+            rosterAttempts.GetValueOrDefault(listing.Id)));
+        if (target is null && ContactActive)
+            target = listings.Values.Where(Eligible).MinBy(listing => rosterAttempts.GetValueOrDefault(listing.Id));
+        if (target is null || !scanErrors.Enable()) return;
+        if (now >= nextRosterBatch)
+        {
+            nextRosterBatch = now.AddSeconds(3);
+            remainingRosterRequests = RostersPerBatch;
+        }
+
+        if (rosterAttempts.Count >= 1000 && !rosterAttempts.ContainsKey(target.Id))
+            rosterAttempts.Remove(rosterAttempts.MinBy(entry => entry.Value).Key);
+        rosterAttempts[target.Id] = now;
+        remainingRosterRequests--;
+        nextRemoteRoster = now.AddSeconds(30);
+        if (remoteRosters.Request(target, now)) RemoteRosterRequests++;
+    }
+
+    private bool RememberListing(Listing listing)
+    {
+        var existing = listings.GetValueOrDefault(listing.Id);
+        if (existing is not null && existing.Seen >= listing.Seen) return false;
+        if (existing is null && listings.Count >= 1000) listings.Remove(listings.MinBy(entry => entry.Value.Seen).Key);
+        listings[listing.Id] = listing;
+        var prior = preview.Parties.GetValueOrDefault(listing.Id);
+        preview.ObserveListing(listing, capturedDetail?.ListingId ?? 0);
+        if (prior is not null && !preview.Parties.ContainsKey(listing.Id) && prior.Collected > rosterAttempts.GetValueOrDefault(listing.Id))
+            rosterAttempts.Remove(listing.Id);
+        return true;
+    }
+
+    private Listing? ObservedListing(ulong id)
+    {
+        var summary = listings.GetValueOrDefault(id);
+        var detail = preview.Parties.GetValueOrDefault(id)?.Recruitment;
+        return summary is null || (detail is not null && detail.Seen > summary.Seen && Social.SameListing(summary, detail))
+            ? detail : summary;
+    }
+
+    internal SocialHit[] SocialHits => ReadSocialHits(DateTimeOffset.UtcNow);
+
+    private SocialHit[] ReadSocialHits(DateTimeOffset now)
+    {
+        if (!ContactActive || !Running) return [];
+        if (now < nextSocialHits) return cachedSocialHits;
+        nextSocialHits = now.AddSeconds(1);
+        var hits = new Dictionary<(ulong Id, string? Name, ushort World), SocialHit>();
+        bool Visible(Listing listing) => Social.ListingRecent(listing, now) && !Settings.IsRecruiterHidden(listing.Leader, now);
+        PartyDetail? Roster(Listing listing) =>
+            preview.Parties.TryGetValue(listing.Id, out var detail) && detail.Recruitment is { } recruitment &&
+            Social.SameListing(listing, recruitment) && Social.MemberRecent(detail.Collected, now) ? detail : null;
+
+        void Observe(Listing listing, PreviewMember member, DateTimeOffset seen)
+        {
+            if (!Social.MemberRecent(seen, now)) return;
+            if (!member.Resolved && socialPeople.TryGetValue(member.Id, out var known) && known.Name.Length > 0)
+            {
+                member = preview.Resolve(member with { Name = known.Name, WorldId = known.World });
+            }
+            var kind = Relation(member);
+            if (kind == SocialKind.None) return;
+            var key = (member.Id, member.Id == 0 ? member.Name.ToUpperInvariant() : null, member.Id == 0 ? member.WorldId : (ushort)0);
+            if (hits.TryGetValue(key, out var prior) && (prior.Seen > seen || prior.Seen == seen && prior.Listing.Seen >= listing.Seen)) return;
+            hits[key] = new(listing, member, kind, seen);
+        }
+
+        // A newer summary can change jobs or fill without proving which member left.
+        foreach (var hit in cachedSocialHits)
+        {
+            var listing = ObservedListing(hit.Listing.Id) ?? hit.Listing;
+            if (Social.SameListing(listing, hit.Listing) && Visible(listing) && !Social.ConfirmsDeparture(hit, Roster(listing)))
+                Observe(listing, hit.Member, hit.Member.Id == listing.Leader ? listing.Seen : hit.Seen);
+        }
+
+        void ObserveRoster(Listing listing)
+        {
+            if (!Visible(listing)) return;
+            var detail = Roster(listing);
+            if (detail is not null)
+                foreach (var member in detail.Members)
+                    Observe(listing, member, member.Id == listing.Leader ? listing.Seen : detail.Collected);
+            if (detail is null || !detail.Members.Any(member => member.Id == listing.Leader))
+            {
+                Observe(listing, preview.Resolve(new PreviewMember(listing.Leader, 0, listing.Host) { WorldId = listing.HomeWorld }), listing.Seen);
+            }
+        }
+
+        foreach (var id in listings.Keys)
+            if (ObservedListing(id) is { } listing) ObserveRoster(listing);
+        foreach (var (id, detail) in preview.Parties)
+            if (!listings.ContainsKey(id) && detail.Recruitment is { } listing) ObserveRoster(listing);
+        return cachedSocialHits = hits.Values.OrderBy(hit => hit.Member.Name).ThenBy(hit => hit.Listing.Id).ToArray();
     }
 
     internal void StartScan()
     {
-        if (!Active || !Running || Joining || !SafeToMonitor()) { ScanStatus = "Start Watch to scan contacts outside duties and combat."; return; }
-        if (contactActive) return;
+        if (!Running) { ScanStatus = "Start Watch to scan contacts."; return; }
         contactActive = true;
-        preview.Quiet(() => { native.RefreshSocial(); return true; }); nextSocialRead = default;
-        var now = DateTimeOffset.UtcNow;
-        nextSweepRestart = now;
-        if (CanStartSweep(now)) StartSweep(now);
+        nextSocialRead = nextNearbyRead = default;
+        InvalidateSocialHits();
     }
+
     internal void SetBrowseAll(bool enabled)
     {
         BrowseAll = enabled;
-        if (!Active || !Running || Joining) return;
-        var now = DateTimeOffset.UtcNow;
-        if (enabled)
-        {
-            nextSweepRestart = now;
-            if (CanStartSweep(now)) StartSweep(now);
-        }
-        else if (!WantsSweep && Scanning) PauseScan("Listing sweep paused.");
+        nextEvaluation = default;
     }
-    private void StartSweep(DateTimeOffset now)
-    {
-        Scanning = true; scanStage = 0; previousPage = ""; nextScanStep = default;
-        InitialRefreshAttempts = 0; LastInitialRefreshAccepted = null; refreshAttemptUntil = scanBlockedSince = default;
-        scannedPages.Clear(); scanPageListingCount = 0; scanAttemptedDetails.Clear();
-        scanPageNeedsSnapshot = false; scanUntil = now.AddMinutes(20); scanReadyUntil = now.AddSeconds(15); nextRefresh = now.AddSeconds(10);
-        OpenFinderForWork();
-        ScanStatus = "Scanning accessible PF pages in short passes.";
-    }
+
     internal void StopScan()
     {
-        contactActive = false; CancelCompanyLookup();
-        if (!BrowseAll) PauseScan("Contact scanning paused.");
-        if (!Active) Stop("Contact scanning stopped.");
+        contactActive = false;
+        NearbyContacts = [];
+        cachedSocialHits = [];
+        InvalidateSocialHits();
+        CancelCompanyLookup();
     }
-    private void PauseScan(string reason)
+
+    internal void RefreshSocialRosters()
     {
-        Scanning = scanPageNeedsSnapshot = false;
-        nextSweepRestart = DateTimeOffset.UtcNow.AddSeconds(2);
-        ScanStatus = reason;
-    }
-    internal void RefreshSocialRosters() { if (ContactActive && Running) { preview.Quiet(() => { native.RefreshSocial(); return true; }); nextSocialRead = default; RefreshCompanyRoster(); } }
-    private bool PageCollectionPending(DateTimeOffset now)
-    {
-        return Matches.Any(match => collectionQueue.CanRequest(match.Listing, preview.Parties, now));
-    }
-    private void TickScan(DateTimeOffset now)
-    {
-        if (!Scanning || now < nextScanStep || collecting || preview.Busy) return;
-        if (preview.DetailOpen)
-        {
-            PauseScan("Refreshing the current PF page while the listing is open.");
-            return;
-        }
-        if (windows.NativeFinderInteracting || native.AdventurerPlateOpen())
-        {
-            if (scanBlockedSince == default) scanBlockedSince = now;
-            if (now - scanBlockedSince >= TimeSpan.FromSeconds(15))
-                RetrySweep("Waiting for native Party Finder or the adventurer plate to be free.", now);
-            else ScanStatus = "Paused while you use native PF or an adventurer plate.";
-            return;
-        }
-        scanBlockedSince = default;
-        ScanStatus = "Scanning accessible PF pages in short passes.";
-        if (now >= scanUntil) { RetrySweep("Contact scan timed out; retrying shortly.", now); return; }
-        var page = native.Page();
-        if (page is null)
-        {
-            if (scanStage == 0 && now < scanReadyUntil) { OpenFinderForWork(); nextScanStep = now.AddMilliseconds(500); return; }
-            RetrySweep("Native PF page controls unavailable; retrying shortly.", now); return;
-        }
-        if (scanStage == 0)
-        {
-            if (page.Area != 0) { if (!preview.Quiet(() => native.AllScope(true))) RetrySweep("Cannot select DC listings; retrying shortly.", now); nextScanStep = now.AddSeconds(3); return; }
-            if (page.Category != 0) { if (!preview.Quiet(() => native.AllScope(false))) RetrySweep("Cannot select all duties; retrying shortly.", now); nextScanStep = now.AddSeconds(3); return; }
-            if (page.Previous) { if (!preview.Quiet(() => native.TurnPage(false))) RetrySweep("Cannot return to first page; retrying shortly.", now); nextScanStep = now.AddSeconds(3); return; }
-            if (InitialRefreshAttempts == 0) refreshAttemptUntil = now.AddSeconds(15);
-            var refreshed = preview.Quiet(native.Refresh); InitialRefreshAttempts++; LastInitialRefreshAccepted = refreshed;
-            if (!refreshed)
-            {
-                if (now >= refreshAttemptUntil) RetrySweep("Native PF refresh unavailable; retrying shortly.", now);
-                else nextScanStep = now.AddSeconds(2);
-                return;
-            }
-            BeginPage(now); scanStage = 1; return;
-        }
-        if (page.Area != 0 || page.Category != 0)
-        { RetrySweep("Native search scope changed; retrying shortly.", now); return; }
-        var pageKey = PageKey(page);
-        if (scanStage == 2)
-        {
-            if (!SweepPolicy.NextPageReady(previousPage, pageKey, scanPageNeedsSnapshot ? lastBatchCount : page.ExpectedListings, page.ExpectedListings))
-            {
-                if (now >= pageUntil) RetrySweep("The next PF page did not arrive completely; retrying shortly.", now);
-                return;
-            }
-            scanStage = 1;
-        }
-        if (scanPageNeedsSnapshot && lastBatchCount < page.ExpectedListings)
-        { RetrySweep("The PF page response was incomplete; retrying shortly.", now); return; }
-        if (scanPageNeedsSnapshot) { scanPageNeedsSnapshot = false; scanPageDeadline = now.AddSeconds(5); }
-        if (!scannedPages.Contains(pageKey) && scannedPages.Count >= 100)
-        { RetrySweep("PF page limit reached; retrying shortly.", now); return; }
-        if (SweepPolicy.WaitForDetails(PageCollectionPending(now), now, scanPageDeadline)) return;
-        if (!scannedPages.Add(pageKey))
-        { RetrySweep("PF repeated a page; retrying shortly.", now); return; }
-        if (!page.Next)
-        {
-            lastSweepPages = scannedPages.Count; completedSweeps++;
-            Scanning = false; nextSweepRestart = now.AddSeconds(10); nextRefresh = now.AddSeconds(10);
-            ScanStatus = $"Last pass: {lastSweepPages} page(s). New passes keep contacts and search results current.";
-            return;
-        }
-        previousPage = pageKey;
-        if (!preview.Quiet(() => native.TurnPage(true))) { RetrySweep("The next-page action was unavailable; retrying shortly.", now); return; }
-        BeginPage(now); scanStage = 2;
-    }
-    private void RetrySweep(string reason, DateTimeOffset now)
-    {
-        Scanning = false; scanPageNeedsSnapshot = false; nextSweepRestart = now.AddSeconds(30); nextRefresh = now.AddSeconds(10);
-        ScanStatus = reason;
-    }
-    private static string PageKey(FinderPage page) => SweepPolicy.PageKey(page.Key);
-    private void BeginPage(DateTimeOffset now)
-    {
-        collecting = true; batchEnded = false; batchStarted = now; batch.Clear(); scanPageListingCount = 0; scanPageNeedsSnapshot = true; lastBatchCount = 0;
-        collectingUntil = now.AddSeconds(3); nextScanStep = now.AddSeconds(3); scanPageDeadline = now.AddSeconds(8); pageUntil = now.AddSeconds(15);
+        if (!ContactActive || !Running || !CanUseNativeFinder() || native.UiBusy()) return;
+        native.RefreshSocial();
+        nextSocialRead = default;
+        RefreshCompanyRoster();
     }
 }

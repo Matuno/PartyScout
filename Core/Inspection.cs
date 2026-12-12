@@ -1,5 +1,11 @@
 namespace PartyScout.Core;
 
+internal sealed record PartySnapshot(bool InParty, ulong Leader, byte[] Jobs, long PartyId, bool Alliance)
+{
+    internal bool SameGroup(PartySnapshot other) => InParty == other.InParty && Leader == other.Leader &&
+        PartyId == other.PartyId && Alliance == other.Alliance;
+}
+
 internal enum NameState { Pending, Resolved, Unavailable }
 internal sealed record PreviewMember(ulong Id, byte Job, string Name = "", string World = "", string Region = "", NameState State = NameState.Pending)
 {
@@ -11,6 +17,9 @@ internal sealed record PartyDetail(ulong Id, uint Duty, string Description, Prev
 {
     internal Listing? Recruitment { get; init; }
     internal DateTimeOffset Collected { get; init; }
+    internal bool MembershipInferred { get; init; }
+    internal bool HasAllMembers => Recruitment is { Filled: > 0 } listing &&
+        Members.Count(member => member.Id != 0 && member.Slot >= 0 && member.Slot < listing.Total) == listing.Filled;
 }
 internal sealed record Performance(int? Kills, double? JobBest, double? AnyBest, string? BestJob, string Status)
 {
@@ -71,12 +80,28 @@ internal sealed class CurrentPartyContext
 
 internal static class Inspection
 {
+    internal static bool IsPublicProfile(byte version, byte flags, byte privacy) =>
+        version != 0 && (flags & 2) == 0 && privacy == 0;
+
+    internal static string ProfileName(string text)
+    {
+        var start = 0;
+        while (start < text.Length && !char.IsLetter(text[start])) start++;
+        var name = text[start..].TrimEnd('\0').Trim();
+        return name.Contains('\uFFFD') || name.Any(char.IsControl) ? "" : name;
+    }
+
     internal static IEnumerable<PartyDetail> LookupBatches(IEnumerable<PartyDetail> ordered) =>
         ordered.GroupBy(detail => detail.Duty).Select(group => group.First() with
         {
             Members = group.SelectMany(detail => detail.Members).Where(member => member.Resolved)
                 .DistinctBy(member => MemberKey(member, group.Key)).ToArray(),
         });
+
+    internal static bool RosterMatches(Listing listing, Listing? previous) => previous is not null &&
+        previous.Leader == listing.Leader && previous.Duty == listing.Duty && previous.Total == listing.Total && previous.Filled == listing.Filled &&
+        previous.JobsPresent.Take(previous.Total).SequenceEqual(listing.JobsPresent.Take(listing.Total)) &&
+        previous.Slots.Take(previous.Total).SequenceEqual(listing.Slots.Take(listing.Total));
 
     internal static PartyDetail? SingleMemberListing(Listing listing)
     {
